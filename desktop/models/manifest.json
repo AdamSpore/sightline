@@ -1,0 +1,19 @@
+{
+  "models": [
+    {
+      "filename": "SightlineGazeTR.onnx",
+      "size_bytes": 45726366,
+      "sha256": "6861f997a22874bb3aa73bb88317219ee130aca9b6c133a83e9aea0c6f22ad55"
+    },
+    {
+      "filename": "SightlineLaptopGaze.onnx",
+      "size_bytes": 11547537,
+      "sha256": "1eb7451a19d6a57cfd3dc574d60c7d9fc563112aebbe22b661c2c3e82b7a5435"
+    },
+    {
+      "filename": "SightlineEyeGaze.onnx",
+      "size_bytes": 317490,
+      "sha256": "d4215d21f2c9c00eb2840ae5c645c903f24ceb9c40c526de0b61199768b601e6"
+    }
+  ]
+}

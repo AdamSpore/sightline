@@ -8,3 +8,10 @@ __pycache__/
 *.pyc
 *.pt
 *.onnx
+*.task
+desktop/.venv/
+desktop/build/
+desktop/dist/
+desktop/assets/
+*.egg-info/
+.pytest_cache/
