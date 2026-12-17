@@ -1,0 +1,10 @@
+.build/
+.build-venv/
+.swiftpm/
+build/
+Sightline.app/
+.DS_Store
+__pycache__/
+*.pyc
+*.pt
+*.onnx

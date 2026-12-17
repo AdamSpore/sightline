@@ -1,0 +1,90 @@
+[
+  {
+    "metadataOutputVersion" : "3.0",
+    "shortDescription" : "Appearance-based 3D gaze estimation (yaw, pitch, epistemic std, and 16-D gaze subspace embedding)",
+    "outputSchema" : [
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float16",
+        "formattedType" : "MultiArray (Float16 1 × 4)",
+        "shortDescription" : "",
+        "shape" : "[1, 4]",
+        "name" : "gaze_summary",
+        "type" : "MultiArray"
+      },
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float16",
+        "formattedType" : "MultiArray (Float16 1 × 12)",
+        "shortDescription" : "",
+        "shape" : "[1, 12]",
+        "name" : "gaze_embedding",
+        "type" : "MultiArray"
+      }
+    ],
+    "storagePrecision" : "Float16",
+    "modelParameters" : [
+
+    ],
+    "author" : "Sightline (MobileOne-S0 gaze backbone, MIT license)",
+    "specificationVersion" : 8,
+    "mlProgramOperationTypeHistogram" : {
+      "Ios17.mul" : 10,
+      "Ios17.sqrt" : 2,
+      "Ios17.linear" : 3,
+      "Ios17.sub" : 5,
+      "Ios17.conv" : 43,
+      "Ios17.concat" : 1,
+      "Ios17.add" : 3,
+      "Ios16.reduceMean" : 1,
+      "Ios17.realDiv" : 1,
+      "Ios16.relu" : 43,
+      "Ios16.softmax" : 2,
+      "Ios17.pow" : 2,
+      "Ios16.reduceSum" : 4,
+      "Ios16.reduceL2Norm" : 1,
+      "Ios17.reshape" : 1,
+      "Ios17.cast" : 1
+    },
+    "computePrecision" : "Mixed (Float16, Float32, Int32)",
+    "isUpdatable" : "0",
+    "stateSchema" : [
+
+    ],
+    "availability" : {
+      "macOS" : "14.0",
+      "tvOS" : "17.0",
+      "visionOS" : "1.0",
+      "watchOS" : "10.0",
+      "iOS" : "17.0",
+      "macCatalyst" : "17.0"
+    },
+    "modelType" : {
+      "name" : "MLModelType_mlProgram"
+    },
+    "inputSchema" : [
+      {
+        "height" : "448",
+        "colorspace" : "RGB",
+        "isOptional" : "0",
+        "width" : "448",
+        "isColor" : "1",
+        "formattedType" : "Image (Color 448 × 448)",
+        "hasSizeFlexibility" : "0",
+        "type" : "Image",
+        "shortDescription" : "",
+        "name" : "face_image"
+      }
+    ],
+    "userDefinedMetadata" : {
+      "com.github.apple.coremltools.conversion_date" : "2026-12-15",
+      "com.github.apple.coremltools.source" : "torch==2.15.0",
+      "com.github.apple.coremltools.version" : "9.0",
+      "com.github.apple.coremltools.source_dialect" : "TorchScript"
+    },
+    "generatedClassName" : "SightlineGaze",
+    "method" : "predict"
+  }
+]
