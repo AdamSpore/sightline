@@ -66,7 +66,14 @@ class MPIIFaceGazeModel(nn.Module):
 
 class SightlineLaptopGazeWrapper(nn.Module):
     """Wraps MPIIFaceGaze resnet_simple with RGB->BGR conversion, exact BGR ImageNet norm,
-    degree outputs [yaw_deg, pitch_deg], and a compact 6-D spatial-attention embedding."""
+    and built-in batch=2 Horizontal-Flip Test-Time Augmentation (TTA):
+    runs [orig, flip] in ONE Apple Neural Engine call and fuses equivariantly:
+      yaw   = 0.5 * (yaw_orig - yaw_flip)
+      pitch = 0.5 * (pitch_orig + pitch_flip)
+    Returns:
+      gaze_angles [1, 2] -> [yaw_deg, pitch_deg]
+      gaze_embed  [1, 6] -> symmetric averaged 6-D spatial-attention embedding
+      flip_diff   [1, 2] -> [|yaw_orig + yaw_flip|, |pitch_orig - pitch_flip|] (epistemic uncertainty)"""
 
     def __init__(self, core: MPIIFaceGazeModel, proj: torch.Tensor) -> None:
         super().__init__()
@@ -78,27 +85,41 @@ class SightlineLaptopGazeWrapper(nn.Module):
         self.rad2deg = 180.0 / float(np.pi)
 
     def forward(self, rgb01: torch.Tensor):
-        # Convert RGB [1, 3, 224, 224] in [0, 1] -> BGR normalized
+        # Convert RGB [1, 3, 224, 224] in [0, 1] -> BGR normalized, then stack [orig, hflip] -> [2, 3, 224, 224]
         r = rgb01[:, 0:1, :, :]
         g = rgb01[:, 1:2, :, :]
         b = rgb01[:, 2:3, :, :]
         bgr = torch.cat([b, g, r], dim=1)
-        x = (bgr - self.bgr_mean) / self.bgr_std
+        x_orig = (bgr - self.bgr_mean) / self.bgr_std
+        x_flip = torch.flip(x_orig, dims=[3])
+        x = torch.cat([x_orig, x_flip], dim=0)       # [2, 3, 224, 224]
 
-        fmap = self.core.feature_extractor(x)        # [1, 256, 14, 14]
-        attn = F.relu(self.core.conv(fmap))          # [1, 1, 14, 14]
-        weighted = fmap * attn                       # [1, 256, 14, 14]
-        flat = weighted.reshape(1, 256 * 14 * 14)    # [1, 50176]
-        pred_rad = self.core.fc(flat)                # [1, 2] = [pitch_rad, yaw_rad]
+        fmap = self.core.feature_extractor(x)        # [2, 256, 14, 14]
+        attn = F.relu(self.core.conv(fmap))          # [2, 1, 14, 14]
+        weighted = fmap * attn                       # [2, 256, 14, 14]
+        flat = weighted.reshape(2, 256 * 14 * 14)    # [2, 50176]
+        pred_rad = self.core.fc(flat)                # [2, 2] = [pitch_rad, yaw_rad]
 
-        pitch_deg = pred_rad[:, 0:1] * self.rad2deg
-        yaw_deg = pred_rad[:, 1:2] * self.rad2deg
+        pitch_orig = pred_rad[0:1, 0:1] * self.rad2deg
+        yaw_orig = pred_rad[0:1, 1:2] * self.rad2deg
+        pitch_flip = pred_rad[1:2, 0:1] * self.rad2deg
+        yaw_flip = pred_rad[1:2, 1:2] * self.rad2deg
+
+        # Equivariant Horizontal-Flip TTA fusion (+yaw = looking right; flipping negates yaw, preserves pitch)
+        yaw_deg = 0.5 * (yaw_orig - yaw_flip)
+        pitch_deg = 0.5 * (pitch_orig + pitch_flip)
         gaze_angles = torch.cat([yaw_deg, pitch_deg], dim=1)
 
-        pooled = torch.mean(weighted, dim=(2, 3))    # [1, 256]
-        pooled_norm = pooled / (torch.norm(pooled, dim=1, keepdim=True) + 1e-6)
+        # Symmetry disagreement serves as a live epistemic uncertainty indicator
+        flip_diff_yaw = torch.abs(yaw_orig + yaw_flip)
+        flip_diff_pitch = torch.abs(pitch_orig - pitch_flip)
+        flip_diff = torch.cat([flip_diff_yaw, flip_diff_pitch], dim=1)
+
+        pooled = torch.mean(weighted, dim=(2, 3))    # [2, 256]
+        pooled_mean = torch.mean(pooled, dim=0, keepdim=True)  # [1, 256]
+        pooled_norm = pooled_mean / (torch.norm(pooled_mean, dim=1, keepdim=True) + 1e-6)
         gaze_embed = torch.matmul(pooled_norm, self.proj)  # [1, 6]
-        return gaze_angles, gaze_embed
+        return gaze_angles, gaze_embed, flip_diff
 
 
 # ---------------------------------------------------------------------------
@@ -213,11 +234,12 @@ def convert_mpiifacegaze(cache_dir: Path, resources_dir: Path) -> None:
     wrapper = SightlineLaptopGazeWrapper(core, proj).eval()
     example = torch.rand(1, 3, 224, 224)
     with torch.no_grad():
-        ref_angles, ref_embed = wrapper(example)
+        ref_angles, ref_embed, ref_diff = wrapper(example)
         traced = torch.jit.trace(wrapper, example)
-        tr_angles, tr_embed = traced(example)
+        tr_angles, tr_embed, tr_diff = traced(example)
         assert torch.allclose(ref_angles, tr_angles, atol=1e-5)
         assert torch.allclose(ref_embed, tr_embed, atol=1e-5)
+        assert torch.allclose(ref_diff, tr_diff, atol=1e-5)
 
     mlpkg = resources_dir / "SightlineLaptopGaze.mlpackage"
     mlmodel = ct.convert(
@@ -236,10 +258,11 @@ def convert_mpiifacegaze(cache_dir: Path, resources_dir: Path) -> None:
         outputs=[
             ct.TensorType(name="gaze_angles"),
             ct.TensorType(name="gaze_embed"),
+            ct.TensorType(name="flip_diff"),
         ],
     )
-    mlmodel.author = "Sightline (MPIIFaceGaze resnet_simple, MIT weights via hysts/ptgaze)"
-    mlmodel.short_description = "Close-range laptop full-face 3D gaze estimator (4.83 deg MAE) + 6-D embedding"
+    mlmodel.author = "Sightline (MPIIFaceGaze resnet_simple + Horizontal-Flip TTA, MIT weights via hysts/ptgaze)"
+    mlmodel.short_description = "Close-range laptop full-face 3D gaze estimator with built-in batch=2 Flip-TTA + 6-D embedding"
     mlmodel.save(str(mlpkg))
 
     # Numerical parity & CoreML benchmark
@@ -248,7 +271,7 @@ def convert_mpiifacegaze(cache_dir: Path, resources_dir: Path) -> None:
     pil = Image.fromarray(arr, mode="RGB")
     exact_x = torch.from_numpy(arr.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)
     with torch.no_grad():
-        pt_ang, pt_emb = wrapper(exact_x)
+        pt_ang, pt_emb, pt_diff = wrapper(exact_x)
 
     loaded = ct.models.MLModel(str(mlpkg))
     for _ in range(5):
@@ -259,7 +282,8 @@ def convert_mpiifacegaze(cache_dir: Path, resources_dir: Path) -> None:
     dt_ms = (time.perf_counter() - t0) * 1000.0 / 30.0
     diff_ang = float(np.max(np.abs(np.array(out["gaze_angles"]).reshape(-1) - pt_ang.numpy().reshape(-1))))
     diff_emb = float(np.max(np.abs(np.array(out["gaze_embed"]).reshape(-1) - pt_emb.numpy().reshape(-1))))
-    print(f"[MPIIFaceGaze] Parity max diff: angles={diff_ang:.4f} deg, embed={diff_emb:.4f}, avg latency={dt_ms:.2f} ms")
+    diff_flp = float(np.max(np.abs(np.array(out["flip_diff"]).reshape(-1) - pt_diff.numpy().reshape(-1))))
+    print(f"[MPIIFaceGaze+FlipTTA] Parity max diff: angles={diff_ang:.4f} deg, embed={diff_emb:.4f}, flip_diff={diff_flp:.4f}, avg latency={dt_ms:.2f} ms")
     compile_mlpackage(mlpkg, resources_dir)
 
 

@@ -55,6 +55,11 @@ public final class TemporalGazeFilter: @unchecked Sendable {
     private var pendingSaccade: (x: Double, y: Double)?
     private var postBlinkFreezeFrames: Int = 0
     private var recentFixations: [(t: TimeInterval, pt: CGPoint)] = []
+    // Stationary fixation centroid integrator: averages raw frames within a calm fixation
+    // to collapse sensor shot noise by ~1/sqrt(N) without adding any saccade lag!
+    private var fixCount: Int = 0
+    private var fixMeanX: Double = 0
+    private var fixMeanY: Double = 0
 
     public init() {}
 
@@ -68,6 +73,9 @@ public final class TemporalGazeFilter: @unchecked Sendable {
             pendingSaccade = nil
             postBlinkFreezeFrames = 0
             recentFixations.removeAll()
+            fixCount = 0
+            fixMeanX = 0
+            fixMeanY = 0
         }
     }
 
@@ -137,6 +145,9 @@ public final class TemporalGazeFilter: @unchecked Sendable {
                         derivY = 0
                         pendingSaccade = nil
                         recentFixations.removeAll()
+                        fixCount = 1
+                        fixMeanX = filteredX
+                        fixMeanY = filteredY
                         return (CGPoint(x: filteredX, y: filteredY), .saccade)
                     }
                 }
@@ -177,7 +188,30 @@ public final class TemporalGazeFilter: @unchecked Sendable {
             filteredX = alpha * effRX + (1.0 - alpha) * filteredX
             filteredY = alpha * effRY + (1.0 - alpha) * filteredY
 
-            let outPt = CGPoint(x: filteredX, y: filteredY)
+            // 4. Stationary fixation centroid integration (1/sqrt(N) noise collapse during calm fixations,
+            //    resetting immediately on displacement > 1.15 sigma so pursuits & small shifts stay crisp).
+            let fixRadius = max(42.0, min(90.0, safeSigma * 1.15))
+            if fixCount == 0 || hypot(rx - fixMeanX, ry - fixMeanY) > fixRadius {
+                fixCount = 1
+                fixMeanX = rx
+                fixMeanY = ry
+            } else {
+                fixCount = min(12, fixCount + 1)
+                let invN = 1.0 / Double(fixCount)
+                fixMeanX += invN * (rx - fixMeanX)
+                fixMeanY += invN * (ry - fixMeanY)
+            }
+
+            let outPt: CGPoint
+            if fixCount >= 4 && speedNorm < 0.10 {
+                let centroidBlend = min(0.42, Double(fixCount - 3) * 0.055)
+                outPt = CGPoint(
+                    x: (1.0 - centroidBlend) * filteredX + centroidBlend * fixMeanX,
+                    y: (1.0 - centroidBlend) * filteredY + centroidBlend * fixMeanY
+                )
+            } else {
+                outPt = CGPoint(x: filteredX, y: filteredY)
+            }
             recentFixations.append((timestamp, outPt))
             // Keep trailing 1.8 seconds for reading-sweep detection.
             let cutoffTime = timestamp - 1.8

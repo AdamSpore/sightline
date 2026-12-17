@@ -2113,4 +2113,338 @@ final class SightlineCoreTests: XCTestCase {
         XCTAssertNil(fBlank.snappedTarget, "Blank space near weak candidates must stay unlocked even if cycle offset > 0")
         XCTAssertTrue(fusion.isCycleInvalidated)
     }
+
+    // MARK: - 22. GazeTR-Hybrid Transformer, Built-In Flip-TTA, 3D Perspective Normalization & V6 Calibration
+
+    func testGazeTRHybridFlipTTAEnsembleSignsAndAntisymmetry() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let faceURL = repoRoot.appendingPathComponent("Resources/SightlineLaptopGaze.mlmodelc")
+        let trURL = repoRoot.appendingPathComponent("Resources/SightlineGazeTR.mlmodelc")
+        let eyeURL = repoRoot.appendingPathComponent("Resources/SightlineEyeGaze.mlmodelc")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trURL.path), "SightlineGazeTR.mlmodelc must exist")
+
+        let runner = try CoreMLGazeRunner(modelURL: faceURL, eyeModelURL: eyeURL, gazeTRModelURL: trURL)
+        XCTAssertTrue(runner.hasTransformerModel)
+        XCTAssertTrue(runner.activeBackendName.contains("GazeTR"))
+        XCTAssertTrue(runner.activeBackendName.contains("Flip-TTA"))
+
+        func makeSyntheticFaceBuffer(irisDX: Double, irisDY: Double) throws -> CVPixelBuffer {
+            var pb: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 224, 224, kCVPixelFormatType_32BGRA, nil, &pb), kCVReturnSuccess)
+            let buf = try XCTUnwrap(pb)
+            CVPixelBufferLockBaseAddress(buf, [])
+            defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+            let base = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+            let bpr = CVPixelBufferGetBytesPerRow(buf)
+            for y in 0..<224 {
+                let row = base + y * bpr
+                for x in 0..<224 {
+                    let fx = Double(x), fy = Double(y)
+                    // Background -> face oval -> eyes -> irises (centered at 111.5 on 0...223 for exact mirror symmetry)
+                    var r = 165.0, g = 138.0, b = 122.0
+                    let faceDist = hypot((fx - 111.5) / 84.0, (fy - 115.0) / 103.0)
+                    if faceDist <= 1.0 {
+                        r = 208.0; g = 170.0; b = 146.0
+                    }
+                    // Nose shadow
+                    if fy >= 74 && fy <= 132 && abs(fx - 111.5) <= (fy - 74.0) * 0.22 {
+                        r = 186.0; g = 148.0; b = 125.0
+                    }
+                    // Mouth
+                    if hypot((fx - 111.5) / 26.0, (fy - 166.0) / 6.0) <= 1.0 {
+                        r = 135.0; g = 76.0; b = 72.0
+                    }
+                    for cx in [61.5, 161.5] {
+                        // Brow
+                        if hypot((fx - cx) / 24.0, (fy - 59.0) / 4.0) <= 1.0 {
+                            r = 58.0; g = 42.0; b = 34.0
+                        }
+                        // Sclera almond
+                        if hypot((fx - cx) / 22.0, (fy - 79.0) / 10.0) <= 1.0 {
+                            r = 242.0; g = 240.0; b = 238.0
+                            let dIris = hypot(fx - (cx + irisDX), fy - (79.0 + irisDY))
+                            if dIris <= 9.0 {
+                                r = 74.0; g = 56.0; b = 44.0
+                            }
+                            if dIris <= 4.0 {
+                                r = 16.0; g = 14.0; b = 14.0
+                            }
+                        }
+                    }
+                    let off = x * 4
+                    row[off] = UInt8(b)
+                    row[off + 1] = UInt8(g)
+                    row[off + 2] = UInt8(r)
+                    row[off + 3] = 255
+                }
+            }
+            return buf
+        }
+
+        // User looking RIGHT -> iris shifted IMAGE-LEFT (irisDX = -6)
+        let outRight = try runner.predictRawFaceBuffer(try makeSyntheticFaceBuffer(irisDX: -6, irisDY: 0))
+        let outLeft = try runner.predictRawFaceBuffer(try makeSyntheticFaceBuffer(irisDX: +6, irisDY: 0))
+        let outUp = try runner.predictRawFaceBuffer(try makeSyntheticFaceBuffer(irisDX: 0, irisDY: -4))
+        let outDown = try runner.predictRawFaceBuffer(try makeSyntheticFaceBuffer(irisDX: 0, irisDY: +4))
+
+        XCTAssertTrue(outRight.hasTransformerModel)
+        XCTAssertEqual(outRight.trEmbedding.count, 8)
+        XCTAssertTrue(outRight.trEmbedding.allSatisfy(\.isFinite))
+
+        // Canonical signs: +yaw = user looking RIGHT, +pitch = user looking UP
+        XCTAssertGreaterThan(outRight.yawDeg, outLeft.yawDeg + 2.0, "MPIIFaceGaze + Flip-TTA must satisfy yawRight > yawLeft")
+        XCTAssertGreaterThan(outUp.pitchDeg, outDown.pitchDeg + 2.0, "MPIIFaceGaze + Flip-TTA must satisfy pitchUp > pitchDown")
+        XCTAssertGreaterThan(outRight.trYawDeg, outLeft.trYawDeg + 5.0, "GazeTR-Hybrid + Flip-TTA must satisfy trYawRight > trYawLeft")
+        XCTAssertGreaterThan(outUp.trPitchDeg, outDown.trPitchDeg + 5.0, "GazeTR-Hybrid + Flip-TTA must satisfy trPitchUp > trPitchDown")
+
+        // Built-in Flip-TTA MUST guarantee near-exact horizontal antisymmetry on mirror-symmetric faces!
+        XCTAssertEqual(outRight.yawDeg + outLeft.yawDeg, 0.0, accuracy: 0.25, "Flip-TTA MPIIFaceGaze must be horizontally antisymmetric")
+        XCTAssertEqual(outRight.trYawDeg + outLeft.trYawDeg, 0.0, accuracy: 0.25, "Flip-TTA GazeTR-Hybrid must be horizontally antisymmetric")
+    }
+
+    func testPerspectiveNormalization3DRayProjectionAndWarping() throws {
+        // 1. User sitting significantly off-center to image-right (u=1350, v=540 in 1920x1080) at Z=600mm,
+        //    looking directly into the camera lens -> virtual normalized gaze is (0 deg, 0 deg)!
+        let norm = try XCTUnwrap(PerspectiveNormalizer.computeNormalization(
+            imageWidth: 1920,
+            imageHeight: 1080,
+            horizontalFOVDegrees: 70.0,
+            targetPixelTopLeft: CGPoint(x: 1350, y: 540),
+            depthMM: 600.0,
+            headYawRad: 0.0,
+            headRollRad: 0.0,
+            roiWidth: 224,
+            roiHeight: 224
+        ))
+
+        let denormCenter = PerspectiveNormalizer.denormalizeGaze(
+            yawNormDeg: 0.0,
+            pitchNormDeg: 0.0,
+            virtualRotation: norm.virtualRotation
+        )
+        // Looking back at the camera lens from image-right requires positive real-camera yaw (aiming image-left)!
+        XCTAssertGreaterThan(denormCenter.yawCamDeg, 10.0)
+        XCTAssertEqual(denormCenter.pitchCamDeg, 0.0, accuracy: 0.05)
+
+        // Exact 3D ray-plane intersection MUST land right on the camera lens (0.0, 0.0) cm!
+        let hitLens = PerspectiveNormalizer.projectGazeRayToScreenCM(
+            center3DMM: norm.targetCenter3DMM,
+            unitRayCam: denormCenter.unitRayCam
+        )
+        XCTAssertEqual(hitLens.xCM, 0.0, accuracy: 0.02, "Off-axis user looking at lens must project exactly to (0, 0) cm")
+        XCTAssertEqual(hitLens.yCM, 0.0, accuracy: 0.02)
+
+        // 2. Viewing-distance multiplicative scaling: leaning 2x farther doubles screen X displacement for fixed angle!
+        let normNear = try XCTUnwrap(PerspectiveNormalizer.computeNormalization(
+            imageWidth: 1920, imageHeight: 1080, horizontalFOVDegrees: 70.0,
+            targetPixelTopLeft: CGPoint(x: 960, y: 540), depthMM: 400.0,
+            headYawRad: 0.0, headRollRad: 0.0, roiWidth: 224, roiHeight: 224
+        ))
+        let normFar = try XCTUnwrap(PerspectiveNormalizer.computeNormalization(
+            imageWidth: 1920, imageHeight: 1080, horizontalFOVDegrees: 70.0,
+            targetPixelTopLeft: CGPoint(x: 960, y: 540), depthMM: 800.0,
+            headYawRad: 0.0, headRollRad: 0.0, roiWidth: 224, roiHeight: 224
+        ))
+        let rayNear = PerspectiveNormalizer.denormalizeGaze(yawNormDeg: 15.0, pitchNormDeg: -10.0, virtualRotation: normNear.virtualRotation)
+        let rayFar = PerspectiveNormalizer.denormalizeGaze(yawNormDeg: 15.0, pitchNormDeg: -10.0, virtualRotation: normFar.virtualRotation)
+        let hitNear = PerspectiveNormalizer.projectGazeRayToScreenCM(center3DMM: normNear.targetCenter3DMM, unitRayCam: rayNear.unitRayCam)
+        let hitFar = PerspectiveNormalizer.projectGazeRayToScreenCM(center3DMM: normFar.targetCenter3DMM, unitRayCam: rayFar.unitRayCam)
+        XCTAssertEqual(hitFar.xCM / hitNear.xCM, 2.0, accuracy: 0.01)
+        XCTAssertEqual(hitFar.yCM / hitNear.yCM, 2.0, accuracy: 0.01)
+
+        // 3. Verify warpToBGRA and warpToGrayscale place targetPixelTopLeft (1260, 420) dead-center in warped ROI!
+        var srcBGRA: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 1920, 1080, kCVPixelFormatType_32BGRA, nil, &srcBGRA), kCVReturnSuccess)
+        let srcBuf = try XCTUnwrap(srcBGRA)
+        CVPixelBufferLockBaseAddress(srcBuf, [])
+        let srcPtr = CVPixelBufferGetBaseAddress(srcBuf)!.assumingMemoryBound(to: UInt8.self)
+        let srcBPR = CVPixelBufferGetBytesPerRow(srcBuf)
+        memset(srcPtr, 0, srcBPR * 1080)
+        // Paint bright 11x11 beacon centered at (1260, 420)
+        for dy in -5...5 {
+            for dx in -5...5 {
+                let off = (420 + dy) * srcBPR + (1260 + dx) * 4
+                srcPtr[off] = 255; srcPtr[off + 1] = 255; srcPtr[off + 2] = 255; srcPtr[off + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(srcBuf, [])
+
+        let warpNorm = try XCTUnwrap(PerspectiveNormalizer.computeNormalization(
+            imageWidth: 1920, imageHeight: 1080, horizontalFOVDegrees: 70.0,
+            targetPixelTopLeft: CGPoint(x: 1260, y: 420), depthMM: 600.0,
+            headYawRad: 0.0, headRollRad: 0.12, roiWidth: 224, roiHeight: 224
+        ))
+        var dstBGRA: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 224, 224, kCVPixelFormatType_32BGRA, nil, &dstBGRA), kCVReturnSuccess)
+        let dstBuf = try XCTUnwrap(dstBGRA)
+        XCTAssertTrue(PerspectiveNormalizer.warpToBGRA(source: srcBuf, destination: dstBuf, inverseHomography: warpNorm.inverseHomography))
+        CVPixelBufferLockBaseAddress(dstBuf, .readOnly)
+        let dstPtr = CVPixelBufferGetBaseAddress(dstBuf)!.assumingMemoryBound(to: UInt8.self)
+        let dstBPR = CVPixelBufferGetBytesPerRow(dstBuf)
+        let centerVal = dstPtr[112 * dstBPR + 112 * 4]
+        let cornerVal = dstPtr[10 * dstBPR + 10 * 4]
+        CVPixelBufferUnlockBaseAddress(dstBuf, .readOnly)
+        XCTAssertGreaterThan(centerVal, 200, "Perspective warp must map target pixel straight to ROI center (112, 112)")
+        XCTAssertEqual(cornerVal, 0)
+
+        let grayNorm = try XCTUnwrap(PerspectiveNormalizer.computeNormalization(
+            imageWidth: 1920, imageHeight: 1080, horizontalFOVDegrees: 70.0,
+            targetPixelTopLeft: CGPoint(x: 1260, y: 420), depthMM: 600.0,
+            headYawRad: 0.0, headRollRad: 0.0, roiWidth: 60, roiHeight: 36
+        ))
+        let grayPatch = try XCTUnwrap(PerspectiveNormalizer.warpToGrayscale(
+            source: srcBuf, inverseHomography: grayNorm.inverseHomography, targetWidth: 60, targetHeight: 36
+        ))
+        XCTAssertGreaterThan(grayPatch[18 * 60 + 30], 0.85, "Grayscale perspective warp must center beacon at (30, 18)")
+    }
+
+    func testV6CalibrationHeadTiltBalanceMACGazeDecayCornealGlintAndFixationCentroid() {
+        // 1. Verify v6 57-D feature vector layout includes corneal glint, GazeTR, 3D ray, S-curve, and CLS embeddings
+        let sampleObs = GazeObservation(
+            timestamp: 1.0,
+            headPose: HeadPose(yaw: 0.05, pitch: -0.02, roll: 0.01, faceCenterX: 0.52, faceCenterY: 0.48, estimatedDistanceCM: 55),
+            eyeFeatures: EyePatchFeatures(
+                leftIrisOffset: CGPoint(x: 0.1, y: -0.05),
+                rightIrisOffset: CGPoint(x: 0.1, y: -0.05),
+                leftVisionPupilOffset: CGPoint(x: 0.12, y: -0.04),
+                rightVisionPupilOffset: CGPoint(x: 0.12, y: -0.04),
+                cornealReflectionOffset: CGPoint(x: 0.03, y: -0.02)
+            ),
+            neural: NeuralGazeOutput(
+                yawDeg: 10, pitchDeg: -8, eyeYawDeg: 9.5, eyePitchDeg: -7.5,
+                trYawDeg: 10.2, trPitchDeg: -8.1,
+                rayScreenXCM: 9.8, rayScreenYCM: 7.9, trRayScreenXCM: 10.0, trRayScreenYCM: 8.0,
+                hasTransformerModel: true,
+                embedding: [0.1, 0.2, 0.3, 0.4],
+                eyeEmbedding: [0.5, 0.6, 0.7, 0.8],
+                trEmbedding: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+            ),
+            screenBrightnessCentroid: CGPoint(x: 0.75, y: 0.5)
+        )
+        let fv = sampleObs.buildFeatureVector()
+        XCTAssertEqual(fv.count, 57)
+        XCTAssertEqual(fv[13], 0.03, accuracy: 1e-6, "Corneal glint X must sit at index 13")
+        XCTAssertEqual(fv[14], -0.02, accuracy: 1e-6, "Corneal glint Y must sit at index 14")
+        XCTAssertNotEqual(fv[15], fv[13], "Screen-brightness-coupled glint must respond to brightness centroid")
+        XCTAssertEqual(fv[20], 10.2 / 35.0, accuracy: 1e-6, "GazeTR yaw must sit at index 20")
+        XCTAssertEqual(fv[22], 9.8 / 20.0, accuracy: 1e-6, "3D ray screen X must sit at index 22")
+        XCTAssertEqual(fv[56], 0.6, accuracy: 1e-6, "6th GazeTR CLS embedding must sit at index 56")
+
+        // 2. Verify head_tilt weight balancing + MAC-Gaze exponential recency decay on implicit clicks
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("sightline_v6_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        let cal = PersonalCalibrator(profileURL: tmpURL)
+        let disp = DisplayMetrics(displayID: 1, frameTopLeft: CGRect(x: 0, y: 0, width: 1728, height: 1117), physicalSizeMM: CGSize(width: 344, height: 222), backingScaleFactor: 2.0)
+
+        func makeSyntheticObs(tx: Double, ty: Double, t: TimeInterval, driftX: Double = 0.0) -> GazeObservation {
+            let yaw = (tx - 0.5 + driftX) * 32.0
+            let pitch = -(ty - 0.5) * 20.0 - 8.0
+            let rayX = 55.0 * tan(yaw * .pi / 180.0)
+            let rayY = 55.0 * tan(-pitch * .pi / 180.0)
+            return GazeObservation(
+                timestamp: t,
+                headPose: HeadPose(estimatedDistanceCM: 55),
+                eyeFeatures: EyePatchFeatures(
+                    leftIrisOffset: CGPoint(x: (tx - 0.5 + driftX) * 0.2, y: (ty - 0.5) * 0.12),
+                    rightIrisOffset: CGPoint(x: (tx - 0.5 + driftX) * 0.2, y: (ty - 0.5) * 0.12),
+                    leftVisionPupilOffset: CGPoint(x: (tx - 0.5 + driftX) * 0.22, y: (ty - 0.5) * 0.14),
+                    rightVisionPupilOffset: CGPoint(x: (tx - 0.5 + driftX) * 0.22, y: (ty - 0.5) * 0.14)
+                ),
+                neural: NeuralGazeOutput(
+                    yawDeg: yaw, pitchDeg: pitch, eyeYawDeg: yaw, eyePitchDeg: pitch,
+                    trYawDeg: yaw, trPitchDeg: pitch,
+                    rayScreenXCM: rayX, rayScreenYCM: rayY, trRayScreenXCM: rayX, trRayScreenYCM: rayY,
+                    hasTransformerModel: true
+                )
+            )
+        }
+
+        let dots: [(Double, Double)] = [
+            (0.06, 0.05), (0.50, 0.05), (0.94, 0.05),
+            (0.06, 0.50), (0.50, 0.50), (0.94, 0.50),
+            (0.06, 0.94), (0.50, 0.94), (0.94, 0.94)
+        ]
+        var explicit: [CalibrationSample] = []
+        var ts = 10.0
+        for (i, d) in dots.enumerated() {
+            for _ in 0..<6 {
+                let o = makeSyntheticObs(tx: d.0, ty: d.1, t: ts)
+                explicit.append(CalibrationSample(timestamp: ts, features: o.buildFeatureVector(), poseVector: o.poseVector, targetNorm: CGPoint(x: d.0, y: d.1), weight: 1.4, source: .explicitDot, groupID: "grid_\(i)"))
+                ts += 0.05
+            }
+        }
+        // Dump 80 extra head_tilt samples on center (0.5, 0.5) — head_tilt balancing must keep grid corners accurate!
+        for _ in 0..<80 {
+            let o = makeSyntheticObs(tx: 0.50, ty: 0.50, t: ts)
+            explicit.append(CalibrationSample(timestamp: ts, features: o.buildFeatureVector(), poseVector: o.poseVector, targetNorm: CGPoint(x: 0.5, y: 0.5), weight: 1.0, source: .explicitDot, groupID: "head_tilt"))
+            ts += 0.05
+        }
+        cal.replaceExplicitSamples(explicit)
+        let cornerObs = makeSyntheticObs(tx: 0.94, ty: 0.94, t: ts)
+        let cornerPred = cal.predict(observation: cornerObs, display: disp)
+        XCTAssertEqual(Double(cornerPred.rawPoint.x) / 1728.0, 0.94, accuracy: 0.03, "Balanced head_tilt must not shrink corner accuracy")
+
+        // MAC-Gaze exponential recency decay: add 10 stale clicks at t=100 (0 drift),
+        // then 10 recent clicks at t=4000 (+0.032 shift = ~55 pt, cleanly inside 2.8 sigma Mahalanobis gate).
+        let testObs = makeSyntheticObs(tx: 0.50, ty: 0.50, t: 4100.0)
+        let baseX = Double(cal.predict(observation: testObs, display: disp).rawPoint.x)
+        var acceptedStale = 0
+        for k in 0..<10 {
+            let o = makeSyntheticObs(tx: 0.50, ty: 0.50, t: 100.0 + Double(k))
+            if cal.addImplicitSample(observation: o, targetLocalPoint: CGPoint(x: 0.50 * 1728.0, y: 0.50 * 1117.0), display: disp) {
+                acceptedStale += 1
+            }
+        }
+        var acceptedRecent = 0
+        for k in 0..<10 {
+            let o = makeSyntheticObs(tx: 0.50, ty: 0.50, t: 4000.0 + Double(k))
+            if cal.addImplicitSample(observation: o, targetLocalPoint: CGPoint(x: 0.532 * 1728.0, y: 0.50 * 1117.0), display: disp) {
+                acceptedRecent += 1
+            }
+        }
+        XCTAssertEqual(acceptedStale, 10)
+        XCTAssertEqual(acceptedRecent, 10)
+        let adaptedX = Double(cal.predict(observation: testObs, display: disp).rawPoint.x)
+        // Also compare against reversed timestamps (where +0.032 clicks are stale and 0-drift clicks are recent)
+        let calRev = PersonalCalibrator(profileURL: tmpURL.appendingPathExtension("rev"))
+        defer { try? FileManager.default.removeItem(at: tmpURL.appendingPathExtension("rev")) }
+        calRev.replaceExplicitSamples(explicit)
+        for k in 0..<10 {
+            let o = makeSyntheticObs(tx: 0.50, ty: 0.50, t: 100.0 + Double(k))
+            _ = calRev.addImplicitSample(observation: o, targetLocalPoint: CGPoint(x: 0.532 * 1728.0, y: 0.50 * 1117.0), display: disp)
+        }
+        for k in 0..<10 {
+            let o = makeSyntheticObs(tx: 0.50, ty: 0.50, t: 4000.0 + Double(k))
+            _ = calRev.addImplicitSample(observation: o, targetLocalPoint: CGPoint(x: 0.50 * 1728.0, y: 0.50 * 1117.0), display: disp)
+        }
+        let adaptedRevX = Double(calRev.predict(observation: testObs, display: disp).rawPoint.x)
+        XCTAssertGreaterThan(adaptedX - baseX, 2.0, "Recent shifted clicks must pull calibration toward current drift")
+        XCTAssertGreaterThan(adaptedX, adaptedRevX + 1.5, "MAC-Gaze exponential time decay must weight recent clicks significantly higher than 1-hour-old clicks")
+
+        // 3. TemporalGazeFilter stationary fixation centroid integration reduces jitter while snapping saccades
+        let tf = TemporalGazeFilter()
+        var jitteredRaw: [Double] = []
+        var filteredOut: [Double] = []
+        let offsets: [Double] = [14, -12, 16, -15, 11, -13, 15, -14, 12, -16, 13, -11]
+        var tNow = 1.0
+        for off in offsets {
+            let rx = 500.0 + off
+            jitteredRaw.append(rx)
+            let res = tf.update(rawPoint: CGPoint(x: rx, y: 400.0), timestamp: tNow, isBlinking: false, uncertaintySigmaPt: 50.0)
+            filteredOut.append(Double(res.point.x))
+            tNow += 0.033
+        }
+        let rawSpread = jitteredRaw.suffix(6).map { abs($0 - 500.0) }.reduce(0, +) / 6.0
+        let filtSpread = filteredOut.suffix(6).map { abs($0 - 500.0) }.reduce(0, +) / 6.0
+        XCTAssertLessThan(filtSpread, rawSpread * 0.35, "Fixation centroid integration must sharply cut stationary jitter")
+
+        // Confirm 2-frame ballistic saccade still snaps immediately!
+        _ = tf.update(rawPoint: CGPoint(x: 1100, y: 400), timestamp: tNow, isBlinking: false)
+        let sacc = tf.update(rawPoint: CGPoint(x: 1110, y: 400), timestamp: tNow + 0.033, isBlinking: false)
+        XCTAssertEqual(sacc.state, .saccade)
+        XCTAssertEqual(Double(sacc.point.x), 1105.0, accuracy: 1.0)
+    }
 }

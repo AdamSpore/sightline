@@ -150,19 +150,31 @@ public struct EyePatchFeatures: Sendable, Codable, Equatable {
 }
 
 public struct NeuralGazeOutput: Sendable, Codable, Equatable {
-    /// Full-face laptop gaze model (MPIIFaceGaze / MobileOne fallback) yaw & pitch in degrees.
+    /// Full-face laptop gaze model (MPIIFaceGaze + Flip-TTA / MobileOne fallback) yaw & pitch in degrees.
     public let yawDeg: Double
     public let pitchDeg: Double
     /// Dedicated binocular 36x60 eye-crop CNN (MPIIGaze) yaw & pitch in degrees.
     public let eyeYawDeg: Double
     public let eyePitchDeg: Double
-    /// Uncertainty std in degrees (epistemic / binocular disagreement).
+    /// Hybrid CNN-Transformer model (GazeTR-Hybrid + Flip-TTA, ETH-XGaze pretrained) yaw & pitch in degrees.
+    public let trYawDeg: Double
+    public let trPitchDeg: Double
+    /// Physics-based 3D gaze-ray to screen-plane intersection (cm, user perspective: +x right, +y down).
+    public let rayScreenXCM: Double
+    public let rayScreenYCM: Double
+    public let trRayScreenXCM: Double
+    public let trRayScreenYCM: Double
+    /// True when the GazeTR-Hybrid Transformer model ran on this frame.
+    public let hasTransformerModel: Bool
+    /// Uncertainty std in degrees (Flip-TTA symmetry + inter-model + binocular disagreement).
     public let yawStdDeg: Double
     public let pitchStdDeg: Double
     /// Full-face gaze-subspace embedding.
     public let embedding: [Double]
     /// Binocular eye-crop gaze-subspace embedding (6-D).
     public let eyeEmbedding: [Double]
+    /// GazeTR-Hybrid Transformer CLS token readout embedding (8-D).
+    public let trEmbedding: [Double]
     public let inferenceMs: Double
     public let backendLabel: String
 
@@ -171,21 +183,37 @@ public struct NeuralGazeOutput: Sendable, Codable, Equatable {
         pitchDeg: Double = 0,
         eyeYawDeg: Double = 0,
         eyePitchDeg: Double = 0,
+        trYawDeg: Double? = nil,
+        trPitchDeg: Double? = nil,
+        rayScreenXCM: Double = 0,
+        rayScreenYCM: Double = 0,
+        trRayScreenXCM: Double = 0,
+        trRayScreenYCM: Double = 0,
+        hasTransformerModel: Bool = false,
         yawStdDeg: Double = 5.0,
         pitchStdDeg: Double = 5.0,
         embedding: [Double] = Array(repeating: 0, count: 12),
         eyeEmbedding: [Double] = Array(repeating: 0, count: 6),
+        trEmbedding: [Double] = Array(repeating: 0, count: 8),
         inferenceMs: Double = 0,
-        backendLabel: String = "MPIIFaceGaze + EyeCNN"
+        backendLabel: String = "GazeTR + MPIIFaceGaze + EyeCNN"
     ) {
         self.yawDeg = yawDeg
         self.pitchDeg = pitchDeg
         self.eyeYawDeg = eyeYawDeg
         self.eyePitchDeg = eyePitchDeg
+        self.trYawDeg = trYawDeg ?? yawDeg
+        self.trPitchDeg = trPitchDeg ?? pitchDeg
+        self.rayScreenXCM = rayScreenXCM
+        self.rayScreenYCM = rayScreenYCM
+        self.trRayScreenXCM = trRayScreenXCM
+        self.trRayScreenYCM = trRayScreenYCM
+        self.hasTransformerModel = hasTransformerModel
         self.yawStdDeg = yawStdDeg
         self.pitchStdDeg = pitchStdDeg
         self.embedding = embedding
         self.eyeEmbedding = eyeEmbedding
+        self.trEmbedding = trEmbedding
         self.inferenceMs = inferenceMs
         self.backendLabel = backendLabel
     }
@@ -216,22 +244,48 @@ public struct GazeObservation: Sendable, Codable {
         self.totalPipelineMs = totalPipelineMs
     }
 
-    /// Compact, high-SNR, physically grounded 34-D feature vector fusing four orthogonal laptop-domain cues:
+    /// High-SNR, physically grounded 57-D feature vector fusing 3D perspective-normalized neural ensemble,
+    /// physics-based 3D gaze-ray screen intersections (arXiv:2502.04074), neural eyelid S-curve polynomials,
+    /// binocular canthus-anchored iris/pupils, and HiFiGaze screen-coupled corneal reflection cues:
     ///   0:       bias (1.0)
     ///   1..6:    canthus-anchored binocular Vision pupils (avgX, avgY, leftX, rightX, leftY, rightY)
-    ///   7..10:   canthus-anchored sub-pixel Timm-Barth iris (avgX, avgY, leftX, rightX)
+    ///   7..10:   roll-aligned canthus-anchored sub-pixel Timm-Barth iris (avgX, avgY, leftX, rightX)
     ///   11..12:  eyelid vertical cues (meanEAR - 0.28, upperLidOffset + 0.22 for bottom-edge/Dock)
-    ///   13..15:  clean binocular pupil quadratic perspective terms (avgVisX^2, avgVisY^2, avgVisX*avgVisY)
-    ///   16..17:  MPIIFaceGaze canonical landmark-aligned laptop 3D gaze (yaw, pitch)
-    ///   18..19:  MPIIGaze binocular 36x60 equalizeHist eye-crop neural gaze (eyeYaw, eyePitch)
-    ///   20..25:  6DoF head pose & position (yaw, pitch, roll, fx, fy, invDepth)
-    ///   26..29:  top-4 full-face laptop gaze-subspace embeddings
-    ///   30..33:  top-4 binocular eye-crop gaze-subspace embeddings
+    ///   13..15:  HiFiGaze corneal glint cues (glintX, glintY, screen-brightness-coupled glintX)
+    ///   16..17:  3D-denormalized Flip-TTA MPIIFaceGaze laptop 3D gaze (yaw, pitch)
+    ///   18..19:  3D-denormalized quality-weighted MPIIGaze binocular eye-crop CNN gaze (eyeYaw, eyePitch)
+    ///   20..21:  3D-denormalized Flip-TTA GazeTR-Hybrid Transformer 3D gaze (trYaw, trPitch)
+    ///   22..25:  Physics-based 3D ray-plane screen intersections (rayX, rayY, trRayX, trRayY in 20cm units)
+    ///   26..33:  Neural nonlinear curvature & vertical eyelid S-curve (ny^2, np^2, ny*np, np^3, ty^2, tp^2, ty*tp, tp^3)
+    ///   34..36:  Binocular Vision pupil quadratic curvature (avgVisX^2, avgVisY^2, avgVisX*avgVisY)
+    ///   37..42:  6DoF head pose & position (yaw, pitch, roll, fx, fy, invDepth)
+    ///   43..46:  top-4 MPIIFaceGaze spatial-attention embeddings
+    ///   47..50:  top-4 MPIIGaze binocular eye-crop embeddings
+    ///   51..56:  top-6 GazeTR-Hybrid 32-D Transformer CLS embeddings
     public func buildFeatureVector() -> [Double] {
         let ny = neural.yawDeg / 35.0
         let np = neural.pitchDeg / 35.0
         let ey = neural.eyeYawDeg / 35.0
         let ep = neural.eyePitchDeg / 35.0
+        let ty = neural.trYawDeg / 35.0
+        let tp = neural.trPitchDeg / 35.0
+
+        // Physics-based 3D gaze-ray screen intersection (auto-falls back to dist * tan(angle) when rayScreen == 0).
+        let distCM = max(25.0, min(130.0, headPose.estimatedDistanceCM))
+        let hasFaceRay = (neural.rayScreenXCM != 0.0 || neural.rayScreenYCM != 0.0)
+        let rayX = hasFaceRay
+            ? (neural.rayScreenXCM / 20.0)
+            : (distCM * tan(max(-1.1, min(1.1, neural.yawDeg * .pi / 180.0))) / 20.0)
+        let rayY = hasFaceRay
+            ? (neural.rayScreenYCM / 20.0)
+            : (distCM * tan(max(-1.1, min(1.1, -neural.pitchDeg * .pi / 180.0))) / 20.0)
+        let hasTRRay = (neural.trRayScreenXCM != 0.0 || neural.trRayScreenYCM != 0.0)
+        let trRayX = hasTRRay
+            ? (neural.trRayScreenXCM / 20.0)
+            : (distCM * tan(max(-1.1, min(1.1, neural.trYawDeg * .pi / 180.0))) / 20.0)
+        let trRayY = hasTRRay
+            ? (neural.trRayScreenYCM / 20.0)
+            : (distCM * tan(max(-1.1, min(1.1, -neural.trPitchDeg * .pi / 180.0))) / 20.0)
 
         let leftVisX = Double(eyeFeatures.leftVisionPupilOffset.x)
         let rightVisX = Double(eyeFeatures.rightVisionPupilOffset.x)
@@ -245,37 +299,51 @@ public struct GazeObservation: Sendable, Codable {
         let avgIrisX = 0.5 * (leftIrisX + rightIrisX)
         let avgIrisY = 0.5 * Double(eyeFeatures.leftIrisOffset.y + eyeFeatures.rightIrisOffset.y)
 
+        let glintX = Double(eyeFeatures.cornealReflectionOffset.x)
+        let glintY = Double(eyeFeatures.cornealReflectionOffset.y)
+        let brightX = screenBrightnessCentroid.x.isFinite ? Double(screenBrightnessCentroid.x) - 0.5 : 0.0
+        let coupledGlintX = glintX - 0.08 * brightX
+
         let hy = headPose.yaw
         let hp = headPose.pitch
         let hr = headPose.roll
         let fx = headPose.faceCenterX - 0.5
         let fy = headPose.faceCenterY - 0.5
-        let invDepth = 60.0 / max(25.0, headPose.estimatedDistanceCM) - 1.0
+        let invDepth = 60.0 / distCM - 1.0
 
         var v: [Double] = [
             1.0,                                    // 0: bias
             avgVisX, avgVisY,                       // 1..2: rigid canthus-anchored Vision pupil
             leftVisX, rightVisX,                    // 3..4: binocular Vision X
             leftVisY, rightVisY,                    // 5..6: binocular Vision Y
-            avgIrisX, avgIrisY,                     // 7..8: rigid canthus-anchored Timm-Barth iris
+            avgIrisX, avgIrisY,                     // 7..8: roll-aligned Timm-Barth iris
             leftIrisX, rightIrisX,                  // 9..10: binocular Timm-Barth X
             eyeFeatures.meanEAR - 0.28,             // 11: eyelid aperture
             eyeFeatures.upperLidOffset + 0.22,      // 12: upper-lid descent (bottom-edge/Dock cue)
-            avgVisX * avgVisX,                      // 13: clean spherical/perspective curvature
-            avgVisY * avgVisY,                      // 14
-            avgVisX * avgVisY,                      // 15
-            ny, np,                                 // 16..17: MPIIFaceGaze laptop 3D gaze
-            ey, ep,                                 // 18..19: MPIIGaze binocular eye-crop CNN gaze
-            hy, hp, hr,                             // 20..22: 3D head orientation (rad)
-            fx, fy, invDepth                        // 23..25: 3D head translation & depth
+            glintX, glintY, coupledGlintX,          // 13..15: HiFiGaze corneal glint + screen luminance coupling
+            ny, np,                                 // 16..17: 3D-denorm Flip-TTA MPIIFaceGaze
+            ey, ep,                                 // 18..19: 3D-denorm quality-weighted MPIIGaze EyeCNN
+            ty, tp,                                 // 20..21: 3D-denorm Flip-TTA GazeTR-Hybrid Transformer
+            rayX, rayY, trRayX, trRayY,             // 22..25: Physics-based 3D gaze-ray screen intersections
+            ny * ny, np * np, ny * np, np * np * np,// 26..29: MPIIFaceGaze curvature + vertical eyelid S-curve
+            ty * ty, tp * tp, ty * tp, tp * tp * tp,// 30..33: GazeTR curvature + vertical eyelid S-curve
+            avgVisX * avgVisX,                      // 34: pupil quadratic curvature
+            avgVisY * avgVisY,                      // 35
+            avgVisX * avgVisY,                      // 36
+            hy, hp, hr,                             // 37..39: 3D head orientation (rad)
+            fx, fy, invDepth                        // 40..42: 3D head translation & depth
         ]
-        // 26..29: top-4 full-face laptop gaze embeddings
+        // 43..46: top-4 MPIIFaceGaze spatial embeddings
         for i in 0..<4 {
             v.append(i < neural.embedding.count ? neural.embedding[i] : 0.0)
         }
-        // 30..33: top-4 binocular eye-crop gaze embeddings
+        // 47..50: top-4 MPIIGaze binocular eye embeddings
         for i in 0..<4 {
             v.append(i < neural.eyeEmbedding.count ? neural.eyeEmbedding[i] : 0.0)
+        }
+        // 51..56: top-6 GazeTR-Hybrid Transformer CLS embeddings
+        for i in 0..<6 {
+            v.append(i < neural.trEmbedding.count ? neural.trEmbedding[i] : 0.0)
         }
         return v
     }

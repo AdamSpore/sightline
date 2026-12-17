@@ -2,6 +2,7 @@ import Foundation
 import Vision
 import CoreVideo
 import CoreGraphics
+import simd
 
 /// Combines Apple Vision (face detection, 6DoF head pose, 76 landmarks, pupils),
 /// EyePatchAnalyzer (sub-pixel Timm-Barth iris + corneal reflection + EAR),
@@ -308,11 +309,12 @@ public final class VisionPipeline: @unchecked Sendable {
         let resolvedLeftVis = leftVisOffset ?? rightVisOffset ?? .zero
         let resolvedRightVis = rightVisOffset ?? leftVisOffset ?? .zero
 
-        // 4. High-res sub-pixel Timm-Barth iris localization inside canthus-anchored 40:24 crops.
-        // Keeping crop aspect ratio strictly 40:24 (height = 0.60 * width) keeps the iris circular
-        // and prevents the crop box from sliding down with the upper eyelid!
+        // 4. High-res roll-aligned sub-pixel Timm-Barth iris localization inside canthus-anchored 40:24 crops.
+        // Extracting strictly along (uAxis, vAxis) keeps the iris circular and eliminates roll-coupled vertical bias!
         var leftIris: CGPoint?
         var rightIris: CGPoint?
+        var leftIrisConf = 0.0
+        var rightIrisConf = 0.0
         var cornealSum = CGPoint.zero
         var cornealCount = 0
         var confSum = 0.0
@@ -320,20 +322,29 @@ public final class VisionPipeline: @unchecked Sendable {
 
         if !isBlinking {
             if leftCanthusWidth >= 8.0 {
-                let lCrop = canthusCropRect(center: leftCanthusMid, eyeWidth: leftCanthusWidth, rigidScale: rigidEyeScale, imgW: imgW, imgH: imgH)
-                if let lPatch = EyePatchAnalyzer.extractGrayscalePatch(from: pixelBuffer, pixelRect: lCrop, targetWidth: 40, targetHeight: 24) {
+                let cropW = min(imgW - 2, max(leftCanthusWidth * 1.45, rigidEyeScale * 1.35))
+                let cropH = min(imgH - 2, cropW * (24.0 / 40.0))
+                if let lPatch = EyePatchAnalyzer.extractRotatedGrayscalePatch(
+                    from: pixelBuffer,
+                    center: leftCanthusMid,
+                    widthPx: cropW,
+                    heightPx: cropH,
+                    uAxis: uAxis,
+                    vAxis: vAxis,
+                    targetWidth: 40,
+                    targetHeight: 24,
+                    mirrorHorizontally: false,
+                    applyHistogramEqualization: false
+                ) {
                     let res = EyePatchAnalyzer.localizeIris(grayscale: lPatch, width: 40, height: 24)
                     if res.confidence > 0.02 {
-                        // Account for half-pixel sampling center ((tx + 0.5) / targetWidth) in bilinear extraction.
-                        let irisPx = CGPoint(
-                            x: lCrop.minX + ((res.irisCenter.x + 0.5) / 40.0) * lCrop.width,
-                            y: lCrop.minY + ((res.irisCenter.y + 0.5) / 24.0) * lCrop.height
-                        )
-                        let rel = CGPoint(x: irisPx.x - leftCanthusMid.x, y: irisPx.y - leftCanthusMid.y)
+                        let duPx = (((res.irisCenter.x + 0.5) / 40.0) - 0.5) * cropW
+                        let dvPx = (((res.irisCenter.y + 0.5) / 24.0) - 0.5) * cropH
                         leftIris = CGPoint(
-                            x: -(rel.x * uAxis.x + rel.y * uAxis.y) / rigidEyeScale,
-                            y: (rel.x * vAxis.x + rel.y * vAxis.y) / rigidEyeScale
+                            x: -duPx / rigidEyeScale,
+                            y: dvPx / rigidEyeScale
                         )
+                        leftIrisConf = res.confidence
                         cornealSum.x += -res.cornealOffset.x
                         cornealSum.y += res.cornealOffset.y
                         cornealCount += 1
@@ -344,19 +355,29 @@ public final class VisionPipeline: @unchecked Sendable {
             }
 
             if rightCanthusWidth >= 8.0 {
-                let rCrop = canthusCropRect(center: rightCanthusMid, eyeWidth: rightCanthusWidth, rigidScale: rigidEyeScale, imgW: imgW, imgH: imgH)
-                if let rPatch = EyePatchAnalyzer.extractGrayscalePatch(from: pixelBuffer, pixelRect: rCrop, targetWidth: 40, targetHeight: 24) {
+                let cropW = min(imgW - 2, max(rightCanthusWidth * 1.45, rigidEyeScale * 1.35))
+                let cropH = min(imgH - 2, cropW * (24.0 / 40.0))
+                if let rPatch = EyePatchAnalyzer.extractRotatedGrayscalePatch(
+                    from: pixelBuffer,
+                    center: rightCanthusMid,
+                    widthPx: cropW,
+                    heightPx: cropH,
+                    uAxis: uAxis,
+                    vAxis: vAxis,
+                    targetWidth: 40,
+                    targetHeight: 24,
+                    mirrorHorizontally: false,
+                    applyHistogramEqualization: false
+                ) {
                     let res = EyePatchAnalyzer.localizeIris(grayscale: rPatch, width: 40, height: 24)
                     if res.confidence > 0.02 {
-                        let irisPx = CGPoint(
-                            x: rCrop.minX + ((res.irisCenter.x + 0.5) / 40.0) * rCrop.width,
-                            y: rCrop.minY + ((res.irisCenter.y + 0.5) / 24.0) * rCrop.height
-                        )
-                        let rel = CGPoint(x: irisPx.x - rightCanthusMid.x, y: irisPx.y - rightCanthusMid.y)
+                        let duPx = (((res.irisCenter.x + 0.5) / 40.0) - 0.5) * cropW
+                        let dvPx = (((res.irisCenter.y + 0.5) / 24.0) - 0.5) * cropH
                         rightIris = CGPoint(
-                            x: -(rel.x * uAxis.x + rel.y * uAxis.y) / rigidEyeScale,
-                            y: (rel.x * vAxis.x + rel.y * vAxis.y) / rigidEyeScale
+                            x: -duPx / rigidEyeScale,
+                            y: dvPx / rigidEyeScale
                         )
+                        rightIrisConf = res.confidence
                         cornealSum.x += -res.cornealOffset.x
                         cornealSum.y += res.cornealOffset.y
                         cornealCount += 1
@@ -387,46 +408,112 @@ public final class VisionPipeline: @unchecked Sendable {
             irisConfidence: avgConf
         )
 
-        // 5. Run laptop-domain CoreML ensemble: MPIIFaceGaze (224x224 roll-aligned face)
-        //    + dedicated batched MPIIGaze binocular 36x60 eye-crop CNN (~1.3 ms total on ANE).
+        // 5. Run 3D perspective-normalized laptop-domain CoreML ensemble:
+        //    GazeTR-Hybrid + MPIIFaceGaze (both with built-in batch=2 Flip-TTA)
+        //    + quality-weighted perspective-normalized MPIIGaze binocular 36x60 eye-crop CNN.
         var neural = NeuralGazeOutput(backendLabel: gazeRunner?.activeBackendName ?? "Geometric")
         if !isBlinking, let runner = gazeRunner {
             // Sort the two canthal centers by image X so image-left is always the user's right eye
             // (mirrored horizontally per ptgaze left-eye convention) and image-right is the user's left eye.
             var rightEye60x36Mirrored: [Float]?
             var leftEye60x36: [Float]?
+            var rightEyeVirtRot: simd_double3x3?
+            var leftEyeVirtRot: simd_double3x3?
+            var rightEyeWeight = 0.5
+            var leftEyeWeight = 0.5
+
             if leftCanthusWidth >= 8.0 && rightCanthusWidth >= 8.0 {
-                let (imgLeftMid, imgLeftW, imgRightMid, imgRightW) = leftCanthusMid.x <= rightCanthusMid.x
-                    ? (leftCanthusMid, leftCanthusWidth, rightCanthusMid, rightCanthusWidth)
-                    : (rightCanthusMid, rightCanthusWidth, leftCanthusMid, leftCanthusWidth)
-                // Canonical MPIIGaze 60x36 eye crop (f=960, d=600mm -> ~48 px fissure width inside 60 px,
-                // i.e. 1.25x canthus width / 0.58x inter-ocular span) + exact 256-bin histogram equalization.
-                let eyeW = max(max(imgLeftW, imgRightW) * 1.25, interOcularPx * 0.58)
-                let eyeH = eyeW * (36.0 / 60.0)
-                rightEye60x36Mirrored = EyePatchAnalyzer.extractRotatedGrayscalePatch(
-                    from: pixelBuffer,
-                    center: imgLeftMid,
-                    widthPx: eyeW,
-                    heightPx: eyeH,
-                    uAxis: uAxis,
-                    vAxis: vAxis,
-                    targetWidth: 60,
-                    targetHeight: 36,
-                    mirrorHorizontally: true,
-                    applyHistogramEqualization: true
-                )
-                leftEye60x36 = EyePatchAnalyzer.extractRotatedGrayscalePatch(
-                    from: pixelBuffer,
-                    center: imgRightMid,
-                    widthPx: eyeW,
-                    heightPx: eyeH,
-                    uAxis: uAxis,
-                    vAxis: vAxis,
-                    targetWidth: 60,
-                    targetHeight: 36,
-                    mirrorHorizontally: false,
-                    applyHistogramEqualization: true
-                )
+                let leftIsImageLeft = leftCanthusMid.x <= rightCanthusMid.x
+                let imgLeftMid = leftIsImageLeft ? leftCanthusMid : rightCanthusMid
+                let imgLeftW = leftIsImageLeft ? leftCanthusWidth : rightCanthusWidth
+                let imgLeftEAR = leftIsImageLeft ? leftEAR : rightEAR
+                let imgLeftConf = leftIsImageLeft ? leftIrisConf : rightIrisConf
+
+                let imgRightMid = leftIsImageLeft ? rightCanthusMid : leftCanthusMid
+                let imgRightW = leftIsImageLeft ? rightCanthusWidth : leftCanthusWidth
+                let imgRightEAR = leftIsImageLeft ? rightEAR : leftEAR
+                let imgRightConf = leftIsImageLeft ? rightIrisConf : leftIrisConf
+
+                // Compute per-eye quality weights from openness (EAR), iris contrast, and head-yaw visibility:
+                // turning head right (+yaw) turns nose bridge toward user's right eye (image-left),
+                // giving user's left eye (image-right) cleaner unoccluded visibility.
+                let yawBiasL = max(0.65, min(1.35, 1.0 + 0.55 * yaw))
+                let yawBiasR = max(0.65, min(1.35, 1.0 - 0.55 * yaw))
+                rightEyeWeight = max(0.15, min(1.0, imgLeftEAR / 0.24)) * (0.65 + 0.35 * min(1.0, imgLeftConf)) * yawBiasR
+                leftEyeWeight = max(0.15, min(1.0, imgRightEAR / 0.24)) * (0.65 + 0.35 * min(1.0, imgRightConf)) * yawBiasL
+
+                let depthMM = clampedDistCM * 10.0
+                if let rNorm = PerspectiveNormalizer.computeNormalization(
+                    imageWidth: Double(imgW),
+                    imageHeight: Double(imgH),
+                    horizontalFOVDegrees: horizontalFOVDegrees,
+                    targetPixelTopLeft: imgLeftMid,
+                    depthMM: depthMM,
+                    headYawRad: yaw,
+                    headRollRad: lmRoll,
+                    roiWidth: 60.0,
+                    roiHeight: 36.0,
+                    focalNorm: 960.0,
+                    distanceNormMM: 600.0
+                ), let lNorm = PerspectiveNormalizer.computeNormalization(
+                    imageWidth: Double(imgW),
+                    imageHeight: Double(imgH),
+                    horizontalFOVDegrees: horizontalFOVDegrees,
+                    targetPixelTopLeft: imgRightMid,
+                    depthMM: depthMM,
+                    headYawRad: yaw,
+                    headRollRad: lmRoll,
+                    roiWidth: 60.0,
+                    roiHeight: 36.0,
+                    focalNorm: 960.0,
+                    distanceNormMM: 600.0
+                ) {
+                    rightEye60x36Mirrored = PerspectiveNormalizer.warpToGrayscale(
+                        source: pixelBuffer,
+                        inverseHomography: rNorm.inverseHomography,
+                        targetWidth: 60,
+                        targetHeight: 36,
+                        mirrorHorizontally: true,
+                        applyHistogramEqualization: true
+                    )
+                    leftEye60x36 = PerspectiveNormalizer.warpToGrayscale(
+                        source: pixelBuffer,
+                        inverseHomography: lNorm.inverseHomography,
+                        targetWidth: 60,
+                        targetHeight: 36,
+                        mirrorHorizontally: false,
+                        applyHistogramEqualization: true
+                    )
+                    rightEyeVirtRot = rNorm.virtualRotation
+                    leftEyeVirtRot = lNorm.virtualRotation
+                } else {
+                    let eyeW = max(max(imgLeftW, imgRightW) * 1.25, interOcularPx * 0.58)
+                    let eyeH = eyeW * (36.0 / 60.0)
+                    rightEye60x36Mirrored = EyePatchAnalyzer.extractRotatedGrayscalePatch(
+                        from: pixelBuffer,
+                        center: imgLeftMid,
+                        widthPx: eyeW,
+                        heightPx: eyeH,
+                        uAxis: uAxis,
+                        vAxis: vAxis,
+                        targetWidth: 60,
+                        targetHeight: 36,
+                        mirrorHorizontally: true,
+                        applyHistogramEqualization: true
+                    )
+                    leftEye60x36 = EyePatchAnalyzer.extractRotatedGrayscalePatch(
+                        from: pixelBuffer,
+                        center: imgRightMid,
+                        widthPx: eyeW,
+                        heightPx: eyeH,
+                        uAxis: uAxis,
+                        vAxis: vAxis,
+                        targetWidth: 60,
+                        targetHeight: 36,
+                        mirrorHorizontally: false,
+                        applyHistogramEqualization: true
+                    )
+                }
             }
 
             if let out = try? runner.predict(
@@ -438,8 +525,14 @@ public final class VisionPipeline: @unchecked Sendable {
                 headYawRad: yaw,
                 headPitchRad: pitch,
                 headRollRad: lmRoll,
+                horizontalFOVDegrees: horizontalFOVDegrees,
+                viewingDistanceCM: clampedDistCM,
                 rightEyeGray60x36Mirrored: rightEye60x36Mirrored,
                 leftEyeGray60x36: leftEye60x36,
+                rightEyeWeight: rightEyeWeight,
+                leftEyeWeight: leftEyeWeight,
+                rightEyeVirtualRotation: rightEyeVirtRot,
+                leftEyeVirtualRotation: leftEyeVirtRot,
                 mirrorHorizontally: true
             ) {
                 neural = out
@@ -536,22 +629,5 @@ public final class VisionPipeline: @unchecked Sendable {
             if dv < minV { minV = dv }
         }
         return max(-0.65, min(0.35, Double(minV / rigidScale)))
-    }
-
-    /// Constructs a circular-preserving 40:24 crop box anchored strictly to the skull-fixed canthal midpoint,
-    /// shifted cleanly within image bounds so aspect ratio never distorts near frame edges.
-    private func canthusCropRect(
-        center: CGPoint,
-        eyeWidth: CGFloat,
-        rigidScale: CGFloat,
-        imgW: CGFloat,
-        imgH: CGFloat
-    ) -> CGRect {
-        guard imgW > 4, imgH > 4 else { return .zero }
-        let cropW = min(imgW - 2, max(eyeWidth * 1.45, rigidScale * 1.35))
-        let cropH = min(imgH - 2, cropW * (24.0 / 40.0))
-        let x = min(max(0, center.x - cropW * 0.5), max(0, imgW - cropW))
-        let y = min(max(0, center.y - cropH * 0.5), max(0, imgH - cropH))
-        return CGRect(x: x, y: y, width: cropW, height: cropH)
     }
 }

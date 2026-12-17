@@ -1,7 +1,7 @@
 [
   {
     "metadataOutputVersion" : "3.0",
-    "shortDescription" : "Close-range laptop full-face 3D gaze estimator (4.83 deg MAE) + 6-D embedding",
+    "shortDescription" : "Close-range laptop full-face 3D gaze estimator with built-in batch=2 Flip-TTA + 6-D embedding",
     "outputSchema" : [
       {
         "hasShapeFlexibility" : "0",
@@ -22,27 +22,39 @@
         "shape" : "[1, 6]",
         "name" : "gaze_embed",
         "type" : "MultiArray"
+      },
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float16",
+        "formattedType" : "MultiArray (Float16 1 × 2)",
+        "shortDescription" : "",
+        "shape" : "[1, 2]",
+        "name" : "flip_diff",
+        "type" : "MultiArray"
       }
     ],
     "storagePrecision" : "Float16",
     "modelParameters" : [
 
     ],
-    "author" : "Sightline (MPIIFaceGaze resnet_simple, MIT weights via hysts\/ptgaze)",
+    "author" : "Sightline (MPIIFaceGaze resnet_simple + Horizontal-Flip TTA, MIT weights via hysts\/ptgaze)",
     "specificationVersion" : 8,
     "mlProgramOperationTypeHistogram" : {
-      "Ios17.mul" : 5,
+      "Ios17.mul" : 9,
       "Ios17.linear" : 2,
-      "Ios17.sub" : 1,
+      "Ios17.sub" : 3,
       "Ios17.conv" : 16,
-      "Ios17.concat" : 2,
-      "Ios17.sliceByIndex" : 5,
-      "Ios16.reduceMean" : 1,
+      "Ios17.concat" : 4,
+      "Ios17.sliceByIndex" : 9,
       "Ios16.maxPool" : 1,
+      "Ios17.add" : 9,
       "Ios16.relu" : 14,
-      "Ios17.add" : 7,
+      "Ios17.abs" : 2,
+      "Ios16.reduceMean" : 2,
       "Ios16.reduceL2Norm" : 1,
       "Ios17.realDiv" : 1,
+      "Ios17.reverse" : 1,
       "Ios17.reshape" : 1,
       "Ios17.cast" : 1
     },

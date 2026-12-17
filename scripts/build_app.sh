@@ -110,7 +110,7 @@ rm -rf "$ICONSET_DIR"
 
 echo "==> Assembling Sightline.app bundle..."
 cp "$BIN_PATH" "$BUNDLE_DIR/Contents/MacOS/${APP_NAME}"
-for MODEL in SightlineLaptopGaze.mlmodelc SightlineEyeGaze.mlmodelc SightlineGaze.mlmodelc; do
+for MODEL in SightlineGazeTR.mlmodelc SightlineLaptopGaze.mlmodelc SightlineEyeGaze.mlmodelc SightlineGaze.mlmodelc; do
   if [[ -d "$ROOT/Resources/$MODEL" ]]; then
     cp -R "$ROOT/Resources/$MODEL" "$BUNDLE_DIR/Contents/Resources/$MODEL"
   fi

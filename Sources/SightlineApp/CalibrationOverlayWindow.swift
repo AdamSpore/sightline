@@ -142,17 +142,18 @@ private struct CalibrationSessionView: View {
     @State private var didEndSessionCleanly: Bool = false
     @State private var activeRunMode: CalibrationSessionMode?
 
-    // 9-point outer & center grid covering edges cleanly without clipping bezel
+    // 9-point outer & center grid reaching close to real Menu Bar (y=0.05), Dock (y=0.94),
+    // and sidebar edges (x=0.06/0.94) so edge targets are interpolated rather than extrapolated.
     private let gridPoints: [CGPoint] = [
         CGPoint(x: 0.50, y: 0.50),
-        CGPoint(x: 0.08, y: 0.10),
-        CGPoint(x: 0.50, y: 0.10),
-        CGPoint(x: 0.92, y: 0.10),
-        CGPoint(x: 0.92, y: 0.50),
-        CGPoint(x: 0.92, y: 0.90),
-        CGPoint(x: 0.50, y: 0.90),
-        CGPoint(x: 0.08, y: 0.90),
-        CGPoint(x: 0.08, y: 0.50)
+        CGPoint(x: 0.06, y: 0.05),
+        CGPoint(x: 0.50, y: 0.05),
+        CGPoint(x: 0.94, y: 0.05),
+        CGPoint(x: 0.94, y: 0.50),
+        CGPoint(x: 0.94, y: 0.94),
+        CGPoint(x: 0.50, y: 0.94),
+        CGPoint(x: 0.06, y: 0.94),
+        CGPoint(x: 0.06, y: 0.50)
     ]
 
     // 4 interior diamond targets (zero pursuit phase lag, completely disjoint from verification corners)
@@ -188,26 +189,35 @@ private struct CalibrationSessionView: View {
                     let activeColor: Color = (phase == .headTiltCenter || isFixationLocked) ? .mint : .cyan
                     ZStack {
                         if phase == .headTiltCenter {
-                            // Live 4-direction head-turn compass around the center fixation dot:
-                            // guarantees real VOR head-yaw & pitch decoupling while eyes stay glued on center!
+                            // Compact on-dot 4-quadrant progress halo (26 pt radius — zero peripheral badges!)
+                            // so your eyes stay 100% locked on the center white pinpoint while turning head!
                             Circle()
-                                .stroke(Color.white.opacity(0.18), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
-                                .frame(width: 148, height: 148)
-                            headDirectionBadge("←", done: headLeftDone)
-                                .offset(x: -96, y: 0)
-                            headDirectionBadge("→", done: headRightDone)
-                                .offset(x: 96, y: 0)
-                            headDirectionBadge("↑", done: headUpDone)
-                                .offset(x: 0, y: -96)
-                            headDirectionBadge("↓", done: headDownDone)
-                                .offset(x: 0, y: 96)
-                            // Live head-orientation bead (moves as you turn head while keeping eyes on center)
+                                .trim(from: 0.39, to: 0.61)
+                                .stroke(headLeftDone ? Color.mint : Color.white.opacity(0.24), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                                .frame(width: 52, height: 52)
+                            Circle()
+                                .trim(from: 0.89, to: 1.0)
+                                .stroke(headRightDone ? Color.mint : Color.white.opacity(0.24), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                                .frame(width: 52, height: 52)
+                            Circle()
+                                .trim(from: 0.0, to: 0.11)
+                                .stroke(headRightDone ? Color.mint : Color.white.opacity(0.24), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                                .frame(width: 52, height: 52)
+                            Circle()
+                                .trim(from: 0.64, to: 0.86)
+                                .stroke(headUpDone ? Color.mint : Color.white.opacity(0.24), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                                .frame(width: 52, height: 52)
+                            Circle()
+                                .trim(from: 0.14, to: 0.36)
+                                .stroke(headDownDone ? Color.mint : Color.white.opacity(0.24), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                                .frame(width: 52, height: 52)
+                            // Tight inner head-pose bead stays inside the 20 pt center zone (no off-center eye pull!)
                             Circle()
                                 .fill(Color.cyan.opacity(0.85))
-                                .frame(width: 10, height: 10)
+                                .frame(width: 7, height: 7)
                                 .offset(
-                                    x: CGFloat(max(-70.0, min(70.0, headDeltaYaw * 520.0))),
-                                    y: CGFloat(max(-70.0, min(70.0, -headDeltaPitch * 780.0)))
+                                    x: CGFloat(max(-20.0, min(20.0, headDeltaYaw * 165.0))),
+                                    y: CGFloat(max(-20.0, min(20.0, -headDeltaPitch * 240.0)))
                                 )
                         }
                         Circle()
@@ -223,8 +233,8 @@ private struct CalibrationSessionView: View {
                     }
                     .position(x: px, y: py)
 
-                    // Dynamically keep instruction pill away from top-row dots (e.g. (0.08, 0.10))
-                    let placeBarAtBottom = targetNorm.y < 0.42
+                    // Dynamically keep instruction pill away from top-row (y=0.05) and bottom-row (y=0.94) dots
+                    let placeBarAtBottom = targetNorm.y < 0.45
                     VStack {
                         if placeBarAtBottom { Spacer() }
                         HStack {
@@ -394,17 +404,6 @@ private struct CalibrationSessionView: View {
         .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.white.opacity(0.18), lineWidth: 1))
     }
 
-    private func headDirectionBadge(_ arrow: String, done: Bool) -> some View {
-        ZStack {
-            Circle()
-                .fill(done ? Color.mint.opacity(0.92) : Color.white.opacity(0.14))
-                .frame(width: 28, height: 28)
-            Text(done ? "✓" : arrow)
-                .font(.system(size: 13, weight: .bold, design: .rounded))
-                .foregroundStyle(done ? .black : .white.opacity(0.85))
-        }
-    }
-
     private func metricPill(title: String, value: String) -> some View {
         VStack(spacing: 4) {
             Text(value)
@@ -560,7 +559,7 @@ private struct CalibrationSessionView: View {
             headDownDone = false
             headDeltaYaw = 0
             headDeltaPitch = 0
-            instruction = "Step 3/3 · Keep eyes glued on center dot — turn head slightly ← → ↑ ↓ to light all 4 checks"
+            instruction = "Step 3/3 · Keep eyes locked on the white center dot — slowly turn head ← → ↑ ↓ to light the ring"
             await waitForFixationSettle(minMs: 650, maxMs: 1300)
             if Task.isCancelled { return }
 
@@ -576,9 +575,9 @@ private struct CalibrationSessionView: View {
 
             var baseYaw: Double? = engine.telemetry.isFaceDetected ? engine.telemetry.headPose.yaw : nil
             var basePitch: Double? = engine.telemetry.isFaceDetected ? engine.telemetry.headPose.pitch : nil
-            let yawThresh = 0.095   // ~5.5 deg natural head turn
-            let pitchThresh = 0.055 // ~3.2 deg natural head tilt
-            let maxSteps = 95       // ~7.5 s generous ceiling
+            let yawThresh = 0.115   // ~6.6 deg real head turn for solid 3D VOR decoupling
+            let pitchThresh = 0.068 // ~3.9 deg real head nod/tilt
+            let maxSteps = 90       // ~6.8 s generous ceiling
             var tiltCaptured = 0
 
             for step in 0..<maxSteps {
@@ -604,17 +603,20 @@ private struct CalibrationSessionView: View {
                 let checks = (headLeftDone ? 1 : 0) + (headRightDone ? 1 : 0) + (headUpDone ? 1 : 0) + (headDownDone ? 1 : 0)
                 progress = max(Double(checks) / 4.0, Double(step + 1) / Double(maxSteps))
 
-                if engine.captureCalibrationSample(
-                    targetNorm: targetNorm,
-                    source: .explicitDot,
-                    weight: 1.0,
-                    groupID: "head_tilt"
-                ) {
-                    capturedCount += 1
-                    tiltCaptured += 1
+                // Sample every other tick (~7 Hz, capped at 36 samples, weight 0.45) so head_tilt
+                // cleanly excites 3D head-pose decoupling without dominating center-dot weight.
+                if step % 2 == 0 && tiltCaptured < 36 {
+                    if engine.captureCalibrationSample(
+                        targetNorm: targetNorm,
+                        source: .explicitDot,
+                        weight: 0.45,
+                        groupID: "head_tilt"
+                    ) {
+                        capturedCount += 1
+                        tiltCaptured += 1
+                    }
                 }
-                if checks == 4 && tiltCaptured >= 22 {
-                    // Brief celebratory pause so user sees all 4 green checks before finishing!
+                if checks == 4 && tiltCaptured >= 16 {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     break
                 }

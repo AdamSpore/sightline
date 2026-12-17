@@ -15,7 +15,7 @@ import CoreGraphics
 public final class PersonalCalibrator: @unchecked Sendable {
     private let lock = NSLock()
 
-    public static let currentProfileVersion = 5
+    public static let currentProfileVersion = 6
 
     public struct SavedProfile: Codable, Sendable {
         public let version: Int
@@ -30,11 +30,13 @@ public final class PersonalCalibrator: @unchecked Sendable {
     // Fitted linear ridge weights for normalized screen X and Y in [0, 1].
     private var weightsX: [Double] = []
     private var weightsY: [Double] = []
-    // Post-Ridge affine gain debiasing (corrects systematic Ridge shrinkage near screen edges).
+    // Post-Ridge affine gain debiasing + LODO-CV-validated vertical cubic S-curve (eyelid nonlinearity).
     private var affineGainX: Double = 1.0
     private var affineBiasX: Double = 0.0
     private var affineGainY: Double = 1.0
     private var affineBiasY: Double = 0.0
+    private var verticalCubicC2: Double = 0.0
+    private var verticalCubicC3: Double = 0.0
     // Instant 1-point drift recenter offset in normalized display units (reset on full recalibration).
     private var driftOffsetNormX: Double = 0.0
     private var driftOffsetNormY: Double = 0.0
@@ -135,6 +137,8 @@ public final class PersonalCalibrator: @unchecked Sendable {
             affineBiasX = 0.0
             affineGainY = 1.0
             affineBiasY = 0.0
+            verticalCubicC2 = 0.0
+            verticalCubicC3 = 0.0
             driftOffsetNormX = 0.0
             driftOffsetNormY = 0.0
             _isFitted = false
@@ -269,21 +273,32 @@ public final class PersonalCalibrator: @unchecked Sendable {
             let h = Double(display.frameTopLeft.height)
 
             guard _isFitted, !weightsX.isEmpty else {
-                // Uncalibrated geometric fallback using canonical laptop 3D gaze + viewing distance:
-                // Webcam sits at top-center (y = 0); looking down -10 deg hits screen center (~10.5 cm below bezel).
+                // Uncalibrated geometric fallback using physics-based 3D gaze-ray intersection (arXiv:2502.04074)
+                // when available, else canonical laptop 3D gaze + viewing distance:
                 let distCM = max(30.0, observation.headPose.estimatedDistanceCM)
-                let yawDeg = observation.neural.yawDeg.isFinite ? max(-60.0, min(60.0, observation.neural.yawDeg)) : 0.0
-                let pitchDeg = observation.neural.pitchDeg.isFinite ? max(-60.0, min(60.0, observation.neural.pitchDeg)) : -10.0
-                let yawRad = yawDeg * .pi / 180.0
-                let pitchRad = pitchDeg * .pi / 180.0
-                let xCM = distCM * tan(yawRad)
-                let yCM = distCM * tan(-pitchRad)
                 let screenWCM = max(20.0, Double(display.physicalSizeMM.width) / 10.0)
                 let screenHCM = max(12.0, Double(display.physicalSizeMM.height) / 10.0)
+                let xCM: Double
+                let yCM: Double
+                if observation.neural.rayScreenXCM != 0.0 || observation.neural.rayScreenYCM != 0.0 {
+                    if observation.neural.hasTransformerModel &&
+                        (observation.neural.trRayScreenXCM != 0.0 || observation.neural.trRayScreenYCM != 0.0) {
+                        xCM = 0.55 * observation.neural.rayScreenXCM + 0.45 * observation.neural.trRayScreenXCM
+                        yCM = 0.55 * observation.neural.rayScreenYCM + 0.45 * observation.neural.trRayScreenYCM
+                    } else {
+                        xCM = observation.neural.rayScreenXCM
+                        yCM = observation.neural.rayScreenYCM
+                    }
+                } else {
+                    let yawDeg = observation.neural.yawDeg.isFinite ? max(-60.0, min(60.0, observation.neural.yawDeg)) : 0.0
+                    let pitchDeg = observation.neural.pitchDeg.isFinite ? max(-60.0, min(60.0, observation.neural.pitchDeg)) : -10.0
+                    xCM = distCM * tan(yawDeg * .pi / 180.0)
+                    yCM = distCM * tan(-pitchDeg * .pi / 180.0)
+                }
                 let nx = min(1.05, max(-0.05, 0.5 + xCM / screenWCM))
                 let ny = min(1.05, max(-0.05, yCM / screenHCM))
                 let rawPt = CGPoint(x: nx * w, y: ny * h)
-                let uncPt = display.degreesToPoints(4.2, viewingDistanceCM: distCM)
+                let uncPt = display.degreesToPoints(3.8, viewingDistanceCM: distCM)
                 return CalibratedGaze(
                     timestamp: observation.timestamp,
                     rawPoint: rawPt,
@@ -341,13 +356,19 @@ public final class PersonalCalibrator: @unchecked Sendable {
         let ridgeX = dot(z, weightsX)
         let ridgeY = dot(z, weightsY)
         var predX = affineGainX * ridgeX + affineBiasX
-        var predY = affineGainY * ridgeY + affineBiasY
+        var predY = applyVerticalPostMap(
+            ridgeY,
+            gain: affineGainY,
+            bias: affineBiasY,
+            c2: verticalCubicC2,
+            c3: verticalCubicC3
+        )
 
         // 3D Geometric Head-Translation Compensation:
         // When the user slides sideways or slouches after static calibration, a pure rigid translation
         // of the head shifts the screen intersection point by the exact physical head displacement.
-        // We compute the residual geometric slope beyond whatever Ridge already assigned to (fx, fy),
-        // with a 1.8% soft-threshold deadzone so static bbox jitter adds zero noise.
+        // In v6 (57-D), the 3D ray-plane intersection channels (22..25) already absorb most head translation,
+        // so we scale the residual fallback conservatively to avoid double-counting.
         if poseMean.count >= 5, featStd.count >= 25 {
             let dfx = observation.headPose.faceCenterX - poseMean[3]
             let dfy = observation.headPose.faceCenterY - poseMean[4]
@@ -364,8 +385,9 @@ public final class PersonalCalibrator: @unchecked Sendable {
                 let geomSlopeX = (2.0 * distCM * 0.7002) / screenWCM
                 let geomSlopeY = (2.0 * distCM * 0.3939) / screenHCM
 
-                let fxIdx = (rawFeat.count == 34 || rawFeat.count == 32) ? 23 : (rawFeat.count == 29 ? 20 : -1)
-                let fyIdx = (rawFeat.count == 34 || rawFeat.count == 32) ? 24 : (rawFeat.count == 29 ? 21 : -1)
+                let isV6 = (rawFeat.count == 57)
+                let fxIdx = isV6 ? 40 : ((rawFeat.count == 34 || rawFeat.count == 32) ? 23 : (rawFeat.count == 29 ? 20 : -1))
+                let fyIdx = isV6 ? 41 : ((rawFeat.count == 34 || rawFeat.count == 32) ? 24 : (rawFeat.count == 29 ? 21 : -1))
                 let learnedSlopeX = (fxIdx > 0 && fxIdx < weightsX.count)
                     ? max(0.0, affineGainX * weightsX[fxIdx] / max(1e-4, featStd[fxIdx]))
                     : 0.0
@@ -373,8 +395,10 @@ public final class PersonalCalibrator: @unchecked Sendable {
                     ? max(0.0, affineGainY * weightsY[fyIdx] / max(1e-4, featStd[fyIdx]))
                     : 0.0
 
-                let residualSlopeX = max(0.0, geomSlopeX - learnedSlopeX) * 0.52
-                let residualSlopeY = max(0.0, geomSlopeY - learnedSlopeY) * 0.45
+                let blendX = isV6 ? 0.32 : 0.52
+                let blendY = isV6 ? 0.28 : 0.45
+                let residualSlopeX = max(0.0, geomSlopeX - learnedSlopeX) * blendX
+                let residualSlopeY = max(0.0, geomSlopeY - learnedSlopeY) * blendY
 
                 predX += max(-0.12, min(0.12, effX * residualSlopeX))
                 predY += max(-0.12, min(0.12, effY * residualSlopeY))
@@ -382,6 +406,19 @@ public final class PersonalCalibrator: @unchecked Sendable {
         }
 
         return (predX, predY)
+    }
+
+    private func applyVerticalPostMap(
+        _ rawPredY: Double,
+        gain: Double,
+        bias: Double,
+        c2: Double,
+        c3: Double
+    ) -> Double {
+        let lin = gain * rawPredY + bias
+        guard c2 != 0.0 || c3 != 0.0 else { return lin }
+        let u = max(-0.62, min(0.62, lin - 0.5))
+        return lin + c2 * (u * u - 0.08) + c3 * (u * u * u)
     }
 
     private func softThreshold(_ v: Double, deadzone: Double) -> Double {
@@ -563,22 +600,77 @@ public final class PersonalCalibrator: @unchecked Sendable {
         let n = all.count
         let floors = physicalStdFloors(dim: dim)
 
+        // 0. Partition stationary fixed-dot groups and compute balanced + MAC-Gaze time-decayed sample weights:
+        //    - Cap total `head_tilt` weight to 1.5x one dot so head-turn frames decouple pose without
+        //      overwhelming the 13 spatial grid dots.
+        //    - Apply exponential time-decay (20-min tau, 0.25 floor) to implicit samples so recent clicks
+        //      and typing carets smoothly absorb lighting & posture drift (arXiv:2505.22769).
+        var fixedDotGroups: [(key: String, indices: [Int], target: CGPoint)] = []
+        var groupMap: [String: [Int]] = [:]
+        var headTiltIndices: [Int] = []
+        var latestImplicitTS: TimeInterval = 0.0
+        for (i, s) in all.enumerated() {
+            if s.source == .explicitDot {
+                let key = dotGroupKey(for: s)
+                if key == "head_tilt" {
+                    headTiltIndices.append(i)
+                } else {
+                    groupMap[key, default: []].append(i)
+                }
+            } else if s.source == .implicitClick || s.source == .implicitCaret {
+                if s.timestamp.isFinite && s.timestamp > latestImplicitTS {
+                    latestImplicitTS = s.timestamp
+                }
+            }
+        }
+        for (k, idxs) in groupMap.sorted(by: { $0.key < $1.key }) where idxs.count >= 2 {
+            fixedDotGroups.append((k, idxs, all[idxs[0]].targetNorm))
+        }
+
+        var effWeights = all.map(\.weight)
+        if !headTiltIndices.isEmpty && fixedDotGroups.count >= 4 {
+            let dotWeightSum = fixedDotGroups.reduce(0.0) { acc, g in
+                acc + g.indices.reduce(0.0) { $0 + effWeights[$1] }
+            }
+            let meanDotWeight = dotWeightSum / Double(fixedDotGroups.count)
+            let rawHeadTiltWeight = headTiltIndices.reduce(0.0) { $0 + effWeights[$1] }
+            let maxHeadTiltWeight = max(1.0, meanDotWeight * 1.5)
+            if rawHeadTiltWeight > maxHeadTiltWeight {
+                let scale = maxHeadTiltWeight / rawHeadTiltWeight
+                for idx in headTiltIndices {
+                    effWeights[idx] *= scale
+                }
+            }
+        }
+        if latestImplicitTS > 0 {
+            for i in 0..<n {
+                let src = all[i].source
+                if src == .implicitClick || src == .implicitCaret {
+                    let age = max(0.0, latestImplicitTS - all[i].timestamp)
+                    let recency = age.isFinite ? max(0.25, exp(-age / 1200.0)) : 1.0
+                    effWeights[i] *= recency
+                }
+            }
+        }
+
         // 1. Compute weighted feature mean & physically floored std (index 0 = bias).
         var mean = [Double](repeating: 0, count: dim)
         var variance = [Double](repeating: 0, count: dim)
         var wSum = 0.0
-        for s in all {
-            wSum += s.weight
+        for i in 0..<n {
+            let wi = effWeights[i]
+            wSum += wi
             for j in 1..<dim {
-                mean[j] += s.weight * s.features[j]
+                mean[j] += wi * all[i].features[j]
             }
         }
         wSum = max(1e-6, wSum)
         for j in 1..<dim { mean[j] /= wSum }
-        for s in all {
+        for i in 0..<n {
+            let wi = effWeights[i]
             for j in 1..<dim {
-                let d = s.features[j] - mean[j]
-                variance[j] += s.weight * d * d
+                let d = all[i].features[j] - mean[j]
+                variance[j] += wi * d * d
             }
         }
         var empVar = [Double](repeating: 1.0, count: dim)
@@ -594,14 +686,16 @@ public final class PersonalCalibrator: @unchecked Sendable {
         // Pose manifold mean & variance for Mahalanobis drift uncertainty.
         var pMean = [Double](repeating: 0, count: pDim)
         var pVar = [Double](repeating: 0, count: pDim)
-        for s in all {
-            for j in 0..<pDim { pMean[j] += s.weight * s.poseVector[j] }
+        for i in 0..<n {
+            let wi = effWeights[i]
+            for j in 0..<pDim { pMean[j] += wi * all[i].poseVector[j] }
         }
         for j in 0..<pDim { pMean[j] /= wSum }
-        for s in all {
+        for i in 0..<n {
+            let wi = effWeights[i]
             for j in 0..<pDim {
-                let d = s.poseVector[j] - pMean[j]
-                pVar[j] += s.weight * d * d
+                let d = all[i].poseVector[j] - pMean[j]
+                pVar[j] += wi * d * d
             }
         }
         for j in 0..<pDim {
@@ -617,30 +711,13 @@ public final class PersonalCalibrator: @unchecked Sendable {
             Z.append(standardizeLocked(s.features))
         }
 
-        // 2. Partition stationary fixed-dot groups (excluding intentional head_tilt & implicit clicks).
-        var fixedDotGroups: [(key: String, indices: [Int], target: CGPoint)] = []
-        var groupMap: [String: [Int]] = [:]
-        var headTiltIndices: [Int] = []
-        for (i, s) in all.enumerated() where s.source == .explicitDot {
-            let key = dotGroupKey(for: s)
-            if key == "head_tilt" {
-                headTiltIndices.append(i)
-            } else {
-                groupMap[key, default: []].append(i)
-            }
-        }
-        for (k, idxs) in groupMap.sorted(by: { $0.key < $1.key }) where idxs.count >= 2 {
-            fixedDotGroups.append((k, idxs, all[idxs[0]].targetNorm))
-        }
-
         // 3. Measure true relative inverse-SNR² within-fixation noise variance from stationary
         // still-head dot groups: `rawWithinVar[j] / max(1e-8, empVar[j])`.
-        // Dividing by UN-FLOORED empirical variance ensures that physically floored features
-        // cannot artificially shrink their noise penalty and steal weight from cleaner cues!
+        let isV6Layout = (dim == 57)
         let hasModernLayout = (dim == 34 || dim == 32)
-        let headPoseRange: ClosedRange<Int>? = hasModernLayout ? (20...25) : ((dim == 29) ? (17...22) : nil)
-        let headYawIdx: Int? = hasModernLayout ? 20 : ((dim == 29) ? 17 : nil)
-        let headPitchIdx: Int? = hasModernLayout ? 21 : ((dim == 29) ? 18 : nil)
+        let headPoseRange: ClosedRange<Int>? = isV6Layout ? (37...42) : (hasModernLayout ? (20...25) : ((dim == 29) ? (17...22) : nil))
+        let headYawIdx: Int? = isV6Layout ? 37 : (hasModernLayout ? 20 : ((dim == 29) ? 17 : nil))
+        let headPitchIdx: Int? = isV6Layout ? 38 : (hasModernLayout ? 21 : ((dim == 29) ? 18 : nil))
 
         var rawWithinVar = [Double](repeating: 0, count: dim)
         var noiseDoF = 0.0
@@ -701,7 +778,7 @@ public final class PersonalCalibrator: @unchecked Sendable {
         var gTotal = [Double](repeating: 0, count: dim * dim)
         var bxTotal = [Double](repeating: 0, count: dim)
         var byTotal = [Double](repeating: 0, count: dim)
-        accumulateNormalEquations(indices: Array(0..<n), samples: all, Z: Z, dim: dim, G: &gTotal, bx: &bxTotal, by: &byTotal)
+        accumulateNormalEquations(indices: Array(0..<n), samples: all, weights: effWeights, Z: Z, dim: dim, G: &gTotal, bx: &bxTotal, by: &byTotal)
 
         let baseLambdas = groupBaseLambdas(dim: dim, sampleCount: n)
 
@@ -713,11 +790,11 @@ public final class PersonalCalibrator: @unchecked Sendable {
         var bestNoiseY = noiseDoF > 0 ? 1.0 : 0.0
         var bestLooX = 0.045
         var bestLooY = 0.055
+        var cachedGroupStats: [(G: [Double], bx: [Double], by: [Double], weight: Double)] = []
 
         if fixedDotGroups.count >= 5 {
             // Precompute per-group sufficient statistics (plus head_tilt if holding out center dot).
-            var groupStats: [(G: [Double], bx: [Double], by: [Double], weight: Double)] = []
-            groupStats.reserveCapacity(fixedDotGroups.count)
+            cachedGroupStats.reserveCapacity(fixedDotGroups.count)
             for g in fixedDotGroups {
                 var idxs = g.indices
                 // Prevent center head-tilt frames from leaking when holding out the center dot (0.5, 0.5).
@@ -728,11 +805,11 @@ public final class PersonalCalibrator: @unchecked Sendable {
                 var gG = [Double](repeating: 0, count: dim * dim)
                 var gBx = [Double](repeating: 0, count: dim)
                 var gBy = [Double](repeating: 0, count: dim)
-                let gw = accumulateNormalEquations(indices: idxs, samples: all, Z: Z, dim: dim, G: &gG, bx: &gBx, by: &gBy)
-                groupStats.append((gG, gBx, gBy, gw))
+                let gw = accumulateNormalEquations(indices: idxs, samples: all, weights: effWeights, Z: Z, dim: dim, G: &gG, bx: &gBx, by: &gBy)
+                cachedGroupStats.append((gG, gBx, gBy, gw))
             }
 
-            let lambdaGrid = [0.4, 1.0, 2.5, 6.0]
+            let lambdaGrid = [0.25, 0.8, 2.2, 6.0]
             let noiseGrid = noiseDoF > 0 ? [0.25, 1.0, 3.0, 8.0] : [0.0]
             var bestObjectiveX = Double.greatestFiniteMagnitude
             var bestObjectiveY = Double.greatestFiniteMagnitude
@@ -748,7 +825,7 @@ public final class PersonalCalibrator: @unchecked Sendable {
                     var allSolved = true
 
                     for (gIdx, g) in fixedDotGroups.enumerated() {
-                        let st = groupStats[gIdx]
+                        let st = cachedGroupStats[gIdx]
                         let remW = max(1.0, wSum - st.weight)
                         var A = [Double](repeating: 0, count: dim * dim)
                         var bx = [Double](repeating: 0, count: dim)
@@ -888,10 +965,10 @@ public final class PersonalCalibrator: @unchecked Sendable {
         weightsX = wx
         weightsY = wy
 
-        // 6b. Fit final Post-Ridge Affine Gain Debiasing (eliminates systematic Ridge edge shrinkage).
-        // Compute gain from uniform explicit dots, and compute bias against the FULL weighted dataset
-        // (explicit + implicit) so continual implicit clicks & carets genuinely adapt drift rather than
-        // getting cancelled back to stale explicit-only dot means!
+        // 6b. Fit final Post-Ridge Affine Gain Debiasing + LODO-CV-validated vertical cubic S-curve
+        // (eliminates Ridge edge shrinkage & top/bottom eyelid S-curvature without risking overfitting).
+        verticalCubicC2 = 0.0
+        verticalCubicC3 = 0.0
         if fixedDotGroups.count >= 5 {
             let predsX = groupMeanZ.map { dot($0, wx) }
             let targsX = fixedDotGroups.map { Double($0.target.x) }
@@ -904,7 +981,7 @@ public final class PersonalCalibrator: @unchecked Sendable {
             if !implicitSamples.isEmpty {
                 var sumPX = 0.0, sumTX = 0.0, sumPY = 0.0, sumTY = 0.0
                 for i in 0..<n {
-                    let w = all[i].weight
+                    let w = effWeights[i]
                     sumPX += w * dot(Z[i], wx)
                     sumTX += w * Double(all[i].targetNorm.x)
                     sumPY += w * dot(Z[i], wy)
@@ -915,6 +992,68 @@ public final class PersonalCalibrator: @unchecked Sendable {
             } else {
                 affineBiasX = dx.bias
                 affineBiasY = dy.bias
+            }
+
+            // Evaluate regularized monotonic vertical cubic S-curve strictly inside LODO CV;
+            // only enable if it beats linear affine debias by >= 2% on held-out dots!
+            if fixedDotGroups.count >= 7 && cachedGroupStats.count == fixedDotGroups.count {
+                var cubicSqErrY = 0.0
+                var cubicEvalCount = 0.0
+                var cubicValid = true
+                for (gIdx, g) in fixedDotGroups.enumerated() {
+                    let st = cachedGroupStats[gIdx]
+                    let remW = max(1.0, wSum - st.weight)
+                    var A = [Double](repeating: 0, count: dim * dim)
+                    var by = [Double](repeating: 0, count: dim)
+                    for i in 0..<dim {
+                        by[i] = byTotal[i] - st.by[i]
+                        let rowOff = i * dim
+                        for j in i..<dim {
+                            var v = gTotal[rowOff + j] - st.G[rowOff + j]
+                            if i == j {
+                                v += baseLambdas[i] * bestLambdaY
+                                if i >= 1 && bestNoiseY > 0 {
+                                    v += bestNoiseY * remW * sigmaNoiseVar[i]
+                                }
+                            }
+                            A[rowOff + j] = v
+                            A[j * dim + i] = v
+                        }
+                    }
+                    guard let foldLy = choleskyFactor(A, dim: dim) else { cubicValid = false; break }
+                    let foldWy = choleskySolve(foldLy, b: by, dim: dim)
+                    var trPredY: [Double] = []
+                    var trTargY: [Double] = []
+                    for otherIdx in 0..<fixedDotGroups.count where otherIdx != gIdx {
+                        trPredY.append(dot(groupMeanZ[otherIdx], foldWy))
+                        trTargY.append(Double(fixedDotGroups[otherIdx].target.y))
+                    }
+                    let foldDy = fitAffineDebias(preds: trPredY, targets: trTargY)
+                    let foldLinY = trPredY.map { foldDy.gain * $0 + foldDy.bias }
+                    let foldC = fitMonotonicVerticalCubicResidual(linearPreds: foldLinY, targets: trTargY)
+                    for idx in g.indices {
+                        let py = applyVerticalPostMap(
+                            dot(Z[idx], foldWy),
+                            gain: foldDy.gain,
+                            bias: foldDy.bias,
+                            c2: foldC.c2,
+                            c3: foldC.c3
+                        )
+                        let ey = Double(all[idx].targetNorm.y) - py
+                        cubicSqErrY += ey * ey
+                        cubicEvalCount += 1.0
+                    }
+                }
+                if cubicValid && cubicEvalCount > 0 {
+                    let cubicLooY = sqrt(cubicSqErrY / cubicEvalCount)
+                    if cubicLooY < bestLooY * 0.98 {
+                        let finalLinY = predsY.map { affineGainY * $0 + dy.bias }
+                        let finalC = fitMonotonicVerticalCubicResidual(linearPreds: finalLinY, targets: targsY)
+                        verticalCubicC2 = finalC.c2
+                        verticalCubicC3 = finalC.c3
+                        bestLooY = cubicLooY
+                    }
+                }
             }
         } else if n >= 8 {
             let predsX = Z.map { dot($0, wx) }
@@ -932,6 +1071,8 @@ public final class PersonalCalibrator: @unchecked Sendable {
             affineBiasX = 0.0
             affineGainY = 1.0
             affineBiasY = 0.0
+            verticalCubicC2 = 0.0
+            verticalCubicC3 = 0.0
         }
 
         // 7. Set calibrated uncertainty sigma (exact Leave-One-Dot-Out RMSE when available, else hat-matrix LOO).
@@ -952,13 +1093,13 @@ public final class PersonalCalibrator: @unchecked Sendable {
                 var levY = 0.0
                 for v in yVecX { levX += v * v }
                 for v in yVecY { levY += v * v }
-                let hiX = min(0.92, all[i].weight * levX)
-                let hiY = min(0.92, all[i].weight * levY)
+                let hiX = min(0.92, effWeights[i] * levX)
+                let hiY = min(0.92, effWeights[i] * levY)
                 let looEx = ex / max(0.08, 1.0 - hiX)
                 let looEy = ey / max(0.08, 1.0 - hiY)
-                looSqX += all[i].weight * looEx * looEx
-                looSqY += all[i].weight * looEy * looEy
-                looWeightSum += all[i].weight
+                looSqX += effWeights[i] * looEx * looEx
+                looSqY += effWeights[i] * looEy * looEy
+                looWeightSum += effWeights[i]
             }
             _looRMSEX = max(0.014, min(0.16, sqrt(looSqX / max(1e-6, looWeightSum))))
             _looRMSEY = max(0.016, min(0.18, sqrt(looSqY / max(1e-6, looWeightSum))))
@@ -1000,12 +1141,66 @@ public final class PersonalCalibrator: @unchecked Sendable {
         return (gain, bias)
     }
 
+    /// Fits a heavily regularized, strictly monotonic 2-parameter cubic vertical residual
+    /// `r(u) = c2*(u^2 - 0.08) + c3*u^3` on `u = linearPred - 0.5` to absorb top/bottom eyelid S-curvature.
+    private func fitMonotonicVerticalCubicResidual(
+        linearPreds: [Double],
+        targets: [Double]
+    ) -> (c2: Double, c3: Double) {
+        let count = min(linearPreds.count, targets.count)
+        guard count >= 6 else { return (0.0, 0.0) }
+        var a00 = 0.08, a01 = 0.0, a11 = 0.08
+        var b0 = 0.0, b1 = 0.0
+        for i in 0..<count {
+            let u = max(-0.6, min(0.6, linearPreds[i] - 0.5))
+            let f0 = u * u - 0.08
+            let f1 = u * u * u
+            let r = targets[i] - linearPreds[i]
+            a00 += f0 * f0
+            a01 += f0 * f1
+            a11 += f1 * f1
+            b0 += f0 * r
+            b1 += f1 * r
+        }
+        let det = a00 * a11 - a01 * a01
+        guard det > 1e-9 else { return (0.0, 0.0) }
+        var c2 = max(-0.24, min(0.24, (a11 * b0 - a01 * b1) / det))
+        var c3 = max(-0.55, min(0.55, (-a01 * b0 + a00 * b1) / det))
+        // Guarantee strict monotonicity across the entire screen range u in [-0.55, 0.55]:
+        // d/du [u + c2*(u^2 - 0.08) + c3*u^3] = 1 + 2*c2*u + 3*c3*u^2 >= 0.45.
+        for step in -11...11 {
+            let u = Double(step) * 0.05
+            let deriv = 1.0 + 2.0 * c2 * u + 3.0 * c3 * u * u
+            if deriv < 0.45 {
+                c2 *= 0.5
+                c3 *= 0.5
+                break
+            }
+        }
+        return (c2, c3)
+    }
+
     /// Physical minimum standard-deviation floors prevent zero-variance / micro-variance calibration
     /// features (especially head position fx, fy when sitting still) from getting amplified 500x.
     /// Non-pose cues keep light safety floors so empirical relative SNR governs their weight cleanly.
     private func physicalStdFloors(dim: Int) -> [Double] {
         var floors = [Double](repeating: 1e-4, count: dim)
         floors[0] = 1.0
+        if dim == 57 {
+            for j in 1...6 { floors[j] = 0.008 }    // canthus-anchored Vision pupils
+            for j in 7...10 { floors[j] = 0.010 }   // roll-aligned Timm-Barth iris
+            for j in 11...12 { floors[j] = 0.010 }  // EAR + upper-eyelid descent
+            for j in 13...15 { floors[j] = 0.008 }  // HiFiGaze corneal glint cues
+            for j in 16...21 { floors[j] = 0.025 }  // 3D-denorm MPIIFaceGaze, EyeCNN, GazeTR-Hybrid
+            for j in 22...25 { floors[j] = 0.030 }  // physics 3D ray-plane screen intersections
+            for j in 26...33 { floors[j] = 0.010 }  // neural quadratic & cubic vertical S-curve
+            for j in 34...36 { floors[j] = 0.004 }  // pupil quadratic curvature
+            for j in 37...39 { floors[j] = 0.13 }   // 3D head orientation (rad ~ 7.5 deg)
+            for j in 40...41 { floors[j] = 0.08 }   // head translation fx, fy (8% of frame)
+            floors[42] = 0.15                       // inverse viewing depth
+            for j in 43..<dim { floors[j] = 0.012 } // face + eye + GazeTR CLS embeddings
+            return floors
+        }
         if dim == 34 || dim == 32 {
             for j in 1...6 { floors[j] = 0.008 }    // canthus-anchored Vision pupils
             for j in 7...10 { floors[j] = 0.010 }   // canthus-anchored Timm-Barth iris
@@ -1036,6 +1231,24 @@ public final class PersonalCalibrator: @unchecked Sendable {
         let sampleScale = max(0.45, min(2.0, 24.0 / Double(max(1, sampleCount))))
         var lambdas = [Double](repeating: 6.0 * sampleScale, count: dim)
         lambdas[0] = 1e-6 // unpenalized intercept
+        if dim == 57 {
+            for j in 1...2 { lambdas[j] = 0.45 * sampleScale }    // primary binocular Vision pupil
+            for j in 3...6 { lambdas[j] = 1.3 * sampleScale }     // left/right Vision pupils
+            for j in 7...10 { lambdas[j] = 1.6 * sampleScale }    // roll-aligned Timm-Barth iris
+            for j in 11...12 { lambdas[j] = 0.85 * sampleScale }  // EAR + upper-eyelid descent
+            for j in 13...15 { lambdas[j] = 1.8 * sampleScale }   // HiFiGaze corneal glint (Wiener self-gated)
+            for j in 16...17 { lambdas[j] = 0.22 * sampleScale }  // ultra-clean Flip-TTA MPIIFaceGaze
+            for j in 18...19 { lambdas[j] = 0.55 * sampleScale }  // quality-weighted MPIIGaze EyeCNN
+            for j in 20...21 { lambdas[j] = 0.22 * sampleScale }  // ultra-clean Flip-TTA GazeTR-Hybrid
+            for j in 22...25 { lambdas[j] = 0.30 * sampleScale }  // physics 3D ray-plane screen intersections
+            for j in 26...33 { lambdas[j] = 1.4 * sampleScale }   // neural curvature & vertical S-curve
+            for j in 34...36 { lambdas[j] = 4.0 * sampleScale }   // pupil quadratic terms
+            for j in 37...39 { lambdas[j] = 3.2 * sampleScale }   // 3D head yaw/pitch/roll
+            for j in 40...42 { lambdas[j] = 6.0 * sampleScale }   // head translation & depth
+            for j in 43...50 { lambdas[j] = 6.0 * sampleScale }   // MPIIFaceGaze + EyeCNN embeddings
+            for j in 51..<dim { lambdas[j] = 4.0 * sampleScale }  // GazeTR-Hybrid 32-D Transformer CLS embeddings
+            return lambdas
+        }
         if dim == 34 || dim == 32 {
             for j in 1...2 { lambdas[j] = 0.35 * sampleScale }    // primary binocular Vision pupil
             for j in 3...6 { lambdas[j] = 1.2 * sampleScale }     // left/right Vision pupils
@@ -1066,6 +1279,7 @@ public final class PersonalCalibrator: @unchecked Sendable {
     private func accumulateNormalEquations(
         indices: [Int],
         samples: [CalibrationSample],
+        weights: [Double],
         Z: [[Double]],
         dim: Int,
         G: inout [Double],
@@ -1075,7 +1289,7 @@ public final class PersonalCalibrator: @unchecked Sendable {
         var totalW = 0.0
         for idx in indices {
             let zi = Z[idx]
-            let wi = samples[idx].weight
+            let wi = weights[idx]
             let tx = Double(samples[idx].targetNorm.x)
             let ty = Double(samples[idx].targetNorm.y)
             totalW += wi
