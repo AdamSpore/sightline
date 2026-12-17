@@ -201,6 +201,13 @@ public final class SightlineEngine: ObservableObject {
             implicitMonitor.isPinGazeHotkeyEnabled = isSkydiveModeEnabled && isPinGazeHotkeyEnabled
         }
     }
+    /// Preferred calibration density (true = 25-point 5x5 Precision + posture decoupling, false = Quick 13-point).
+    @Published public var preferPrecisionCalibration: Bool = true {
+        didSet {
+            guard !isInitializing else { return }
+            saveBoolPref("preferPrecisionCalibration", preferPrecisionCalibration)
+        }
+    }
 
     private func loadBoolPref(_ key: String, default defaultValue: Bool) -> Bool {
         let fullKey = "sightline.pref.\(key)"
@@ -248,6 +255,7 @@ public final class SightlineEngine: ObservableObject {
         self.showAgentTelemetryStrip = loadBoolPref("showAgentTelemetryStrip", default: false)
         self.showRecentFixationGhost = loadBoolPref("showRecentFixationGhost", default: false)
         self.isPinGazeHotkeyEnabled = loadBoolPref("pinGazeHotkey", default: true)
+        self.preferPrecisionCalibration = loadBoolPref("preferPrecisionCalibration", default: true)
         self.isInitializing = false
 
         _ = calibrator.loadProfileIfAvailable()
@@ -706,6 +714,35 @@ public final class SightlineEngine: ObservableObject {
             flashActionNotice("Look directly at cursor & press ⌥R to recenter")
         }
         return ok
+    }
+
+    /// Returns true once the camera + Vision + CoreML pipeline is actively delivering
+    /// fresh non-blinking face observations (used to prevent cold-start camera warmup
+    /// from silently skipping the first calibration dot).
+    public func hasFreshFaceObservation(maxAgeSeconds: TimeInterval = 0.35) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        return shared.lock.withLock {
+            guard let obs = shared.latestObservation,
+                  (now - shared.latestObservationHostTime) < maxAgeSeconds,
+                  !obs.eyeFeatures.isBlinking else {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Returns the freshest non-blinking 6DoF head pose directly from the pipeline lock
+    /// (used by pose-novelty sampling during calibration head-turn & posture-shift stages).
+    public func latestLiveHeadPose(maxAgeSeconds: TimeInterval = 0.35) -> HeadPose? {
+        let now = ProcessInfo.processInfo.systemUptime
+        return shared.lock.withLock {
+            guard let obs = shared.latestObservation,
+                  (now - shared.latestObservationHostTime) < maxAgeSeconds,
+                  !obs.eyeFeatures.isBlinking else {
+                return nil
+            }
+            return obs.headPose
+        }
     }
 
     /// Returns true when the last 3 non-blinking camera frames show steady binocular pupil fixation

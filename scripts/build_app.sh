@@ -16,16 +16,130 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-echo "==> Generating macOS app icon (.icns)..."
+echo "==> Generating macOS app icon (.icns) from Resources/AppIconSource.png..."
 ICONSET_DIR="$ROOT/.build/AppIcon.iconset"
+ICON_SRC="$ROOT/Resources/AppIconSource.png"
+if [[ ! -f "$ICON_SRC" ]]; then
+  echo "Error: AppIconSource.png not found at $ICON_SRC" >&2
+  exit 1
+fi
 rm -rf "$ICONSET_DIR" "$BUNDLE_DIR"
 mkdir -p "$ICONSET_DIR" "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources"
 
-swift - "$ICONSET_DIR" <<'SWIFT'
+swift - "$ICON_SRC" "$ICONSET_DIR" <<'SWIFT'
 import AppKit
 import CoreGraphics
+import QuartzCore
 
-let outDir = CommandLine.arguments[1]
+let srcPath = CommandLine.arguments[1]
+let outDir = CommandLine.arguments[2]
+
+guard let srcImage = NSImage(contentsOfFile: srcPath),
+      let srcCG = srcImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    fputs("Error: Could not load source icon image at \(srcPath)\n", stderr)
+    exit(1)
+}
+
+/// Renders a symmetric Apple macOS continuous-squircle alpha mask (fill or border) using
+/// CoreAnimation's native `.continuous` corner curve, then composites the artwork via
+/// CoreGraphics so orientation is guaranteed right-side-up with zero headless AppKit quirks.
+func renderSquircleMask(canvasPx px: Int, bodyRect: CGRect, cornerRadius: CGFloat, borderWidth: CGFloat?) -> CGImage {
+    let cg = CGContext(
+        data: nil,
+        width: px,
+        height: px,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    let root = CALayer()
+    root.frame = CGRect(x: 0, y: 0, width: px, height: px)
+    root.backgroundColor = NSColor.clear.cgColor
+
+    let shape = CALayer()
+    shape.frame = bodyRect
+    shape.cornerRadius = cornerRadius
+    shape.cornerCurve = .continuous
+    if let bw = borderWidth {
+        shape.backgroundColor = NSColor.clear.cgColor
+        shape.borderWidth = bw
+        shape.borderColor = NSColor.white.cgColor
+    } else {
+        shape.backgroundColor = NSColor.white.cgColor
+    }
+    root.addSublayer(shape)
+    root.render(in: cg)
+    return cg.makeImage()!
+}
+
+func renderMasterIcon(size px: Int) -> CGImage {
+    let s = CGFloat(px)
+    let fullRect = CGRect(x: 0, y: 0, width: s, height: s)
+    let inset = s * (100.0 / 1024.0)
+    let bodySize = s - 2.0 * inset
+    let cornerRadius = bodySize * 0.2237
+    let bodyRect = CGRect(x: inset, y: inset, width: bodySize, height: bodySize)
+
+    let fillMask = renderSquircleMask(canvasPx: px, bodyRect: bodyRect, cornerRadius: cornerRadius, borderWidth: nil)
+    let rimMask = renderSquircleMask(canvasPx: px, bodyRect: bodyRect, cornerRadius: cornerRadius, borderWidth: max(2.0, s * 0.0038))
+
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let cg = CGContext(
+        data: nil,
+        width: px,
+        height: px,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    cg.interpolationQuality = .high
+    cg.setAllowsAntialiasing(true)
+    cg.setShouldAntialias(true)
+
+    // 1. Authentic macOS Dock drop shadow cast by the exact continuous squircle silhouette
+    cg.saveGState()
+    cg.setShadow(
+        offset: CGSize(width: 0, height: -s * 0.012),
+        blur: s * 0.036,
+        color: NSColor.black.withAlphaComponent(0.34).cgColor
+    )
+    cg.beginTransparencyLayer(auxiliaryInfo: nil)
+    cg.clip(to: fullRect, mask: fillMask)
+    cg.setFillColor(NSColor(calibratedRed: 0.09, green: 0.22, blue: 0.70, alpha: 1.0).cgColor)
+    cg.fill(bodyRect)
+    cg.endTransparencyLayer()
+    cg.restoreGState()
+
+    // 2. Crisp right-side-up artwork clipped to the continuous squircle
+    cg.saveGState()
+    cg.clip(to: fullRect, mask: fillMask)
+    cg.draw(srcCG, in: bodyRect)
+    cg.restoreGState()
+
+    // 3. Subtle top-lit specular glass inner rim highlight matching native macOS icons
+    cg.saveGState()
+    cg.clip(to: fullRect, mask: rimMask)
+    let rimColors = [
+        NSColor.white.withAlphaComponent(0.24).cgColor,
+        NSColor.white.withAlphaComponent(0.06).cgColor,
+        NSColor.white.withAlphaComponent(0.015).cgColor
+    ] as CFArray
+    let rimGrad = CGGradient(colorsSpace: colorSpace, colors: rimColors, locations: [0.0, 0.45, 1.0])!
+    cg.drawLinearGradient(
+        rimGrad,
+        start: CGPoint(x: s * 0.5, y: bodyRect.maxY),
+        end: CGPoint(x: s * 0.5, y: bodyRect.minY),
+        options: []
+    )
+    cg.restoreGState()
+
+    return cg.makeImage()!
+}
+
+let masterCG = renderMasterIcon(size: 1024)
+
 let sizes: [(Int, String)] = [
     (16, "icon_16x16.png"),
     (32, "icon_16x16@2x.png"),
@@ -50,62 +164,24 @@ for (px, name) in sizes {
     )!
     NSGraphicsContext.saveGraphicsState()
     let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+    ctx.imageInterpolation = .high
     NSGraphicsContext.current = ctx
     let cg = ctx.cgContext
-    let s = CGFloat(px)
-
-    // Rounded dark slate squircle background
-    let inset = s * 0.06
-    let bgRect = CGRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
-    let bgPath = CGPath(roundedRect: bgRect, cornerWidth: s * 0.22, cornerHeight: s * 0.22, transform: nil)
-    cg.addPath(bgPath)
-    cg.clip()
-
-    let gradColors = [
-        NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0).cgColor,
-        NSColor(calibratedRed: 0.09, green: 0.16, blue: 0.24, alpha: 1.0).cgColor
-    ] as CFArray
-    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gradColors, locations: [0, 1])!
-    cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: s), end: CGPoint(x: s, y: 0), options: [])
-
-    // Outer eye contour arcs
-    let cx = s * 0.5
-    let cy = s * 0.5
-    let eyeW = s * 0.36
-    let eyeH = s * 0.22
-    let eyePath = CGMutablePath()
-    eyePath.move(to: CGPoint(x: cx - eyeW, y: cy))
-    eyePath.addQuadCurve(to: CGPoint(x: cx + eyeW, y: cy), control: CGPoint(x: cx, y: cy + eyeH * 1.65))
-    eyePath.addQuadCurve(to: CGPoint(x: cx - eyeW, y: cy), control: CGPoint(x: cx, y: cy - eyeH * 1.65))
-    cg.addPath(eyePath)
-    cg.setStrokeColor(NSColor(calibratedRed: 0.25, green: 0.88, blue: 0.96, alpha: 0.92).cgColor)
-    cg.setLineWidth(max(1.5, s * 0.036))
-    cg.strokePath()
-
-    // Glowing iris ring
-    let irisR = s * 0.16
-    cg.setFillColor(NSColor(calibratedRed: 0.14, green: 0.84, blue: 0.78, alpha: 0.26).cgColor)
-    cg.fillEllipse(in: CGRect(x: cx - irisR, y: cy - irisR, width: irisR * 2, height: irisR * 2))
-    cg.setStrokeColor(NSColor(calibratedRed: 0.28, green: 0.96, blue: 0.82, alpha: 0.95).cgColor)
-    cg.setLineWidth(max(1.2, s * 0.028))
-    cg.strokeEllipse(in: CGRect(x: cx - irisR, y: cy - irisR, width: irisR * 2, height: irisR * 2))
-
-    // Pupil + corneal glint dot
-    let pupilR = s * 0.068
-    cg.setFillColor(NSColor.white.cgColor)
-    cg.fillEllipse(in: CGRect(x: cx - pupilR, y: cy - pupilR, width: pupilR * 2, height: pupilR * 2))
-
-    let glintR = s * 0.026
-    cg.setFillColor(NSColor(calibratedRed: 0.45, green: 0.98, blue: 1.0, alpha: 1.0).cgColor)
-    cg.fillEllipse(in: CGRect(x: cx + irisR * 0.45 - glintR, y: cy + irisR * 0.45 - glintR, width: glintR * 2, height: glintR * 2))
-
+    cg.interpolationQuality = .high
+    cg.draw(masterCG, in: CGRect(x: 0, y: 0, width: px, height: px))
     NSGraphicsContext.restoreGraphicsState()
+
     let data = rep.representation(using: .png, properties: [:])!
     try! data.write(to: URL(fileURLWithPath: "\(outDir)/\(name)"))
 }
 SWIFT
 
 iconutil -c icns "$ICONSET_DIR" -o "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
+for ICON_ASSET in AppIconSource.png AppIconAIShare.png ModeHandsFreeIcon.png ModeAIShareIcon.png CalQuickIcon.png CalPrecisionIcon.png; do
+  if [[ -f "$ROOT/Resources/$ICON_ASSET" ]]; then
+    cp "$ROOT/Resources/$ICON_ASSET" "$BUNDLE_DIR/Contents/Resources/$ICON_ASSET"
+  fi
+done
 rm -rf "$ICONSET_DIR"
 
 echo "==> Assembling Sightline.app bundle..."

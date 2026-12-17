@@ -15,7 +15,7 @@ if models_dir.is_dir():
         if f.suffix in (".onnx", ".task", ".json"):
             datas.append((str(f), "models"))
 
-datas += collect_data_files("mediapipe")
+datas += collect_data_files("mediapipe") + collect_data_files("sightline_desktop")
 binaries = collect_dynamic_libs("onnxruntime") + collect_dynamic_libs("mediapipe")
 hiddenimports = (
     collect_submodules("sightline_desktop")

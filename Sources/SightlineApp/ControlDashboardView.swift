@@ -2,508 +2,589 @@ import SwiftUI
 import AppKit
 import SightlineCore
 
+/// Minimalist consumer control window for Sightline.
+/// - Shows clean Permissions Setup if Camera access hasn't been granted yet.
+/// - Otherwise shows a serene mode-based home screen:
+///   1. Live status header + Pause/Start + Settings button
+///   2. Two clear mode cards: "Hands-Free Mac" vs "Share Eyes with AI"
+///   3. Only the 3–4 relevant controls for the active mode
+///   4. Calibration health & one-click Recalibrate / Recenter
 struct ControlDashboardView: View {
     @ObservedObject var engine: SightlineEngine
     @ObservedObject var permissions: PermissionsManager
-    let isCalibrationPresented: Bool
-    let onStartCalibration: () -> Void
-    let onStartVerification: () -> Void
+    @ObservedObject var coordinator: AppCoordinator
+    @Environment(\.openWindow) private var openWindow
+
+    @State private var dismissedPermissionsTip = false
+    @State private var copiedInstructions = false
 
     var body: some View {
-        let snap = engine.telemetry
-        let fused = snap.fused
-
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                headerBar(snap: snap)
-                permissionsSection
-                lookingAtCard(snap: snap, fused: fused)
-                skydiveContextSection(snap: snap)
-                miniScreenRadar(snap: snap, fused: fused)
-                metricsGrid(snap: snap, fused: fused)
-                controlsSection
+        ZStack(alignment: .bottom) {
+            Group {
+                if !permissions.cameraGranted || coordinator.isOnboardingRequired {
+                    OnboardingPermissionsView(
+                        permissions: permissions,
+                        onContinueToCalibration: {
+                            coordinator.completeOnboardingAndCalibrate()
+                        },
+                        onRelaunchApp: {
+                            coordinator.relaunchApp()
+                        }
+                    )
+                } else {
+                    mainHomeView
+                }
             }
-            .padding(16)
+            .frame(minWidth: 416, minHeight: 530)
+            .background(Color(nsColor: .windowBackgroundColor))
+
+            // Transient toast banner for actions or errors
+            if let toastMessage = engine.lastError ?? engine.lastActionNotice {
+                let isError = (engine.lastError != nil)
+                HStack(spacing: 8) {
+                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isError ? .orange : SightlineTheme.successMint)
+                    Text(toastMessage)
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(
+                    Capsule().stroke((isError ? Color.orange : SightlineTheme.successMint).opacity(0.35), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .frame(minWidth: 480, minHeight: 620)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear { permissions.refresh() }
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: engine.lastActionNotice)
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: engine.lastError)
+        .background(
+            WindowAccessor { win in
+                coordinator.registerDashboardWindow(win)
+            }
+        )
+        .onAppear {
+            coordinator.registerOpenWindowAction { [openWindow] in
+                openWindow(id: "dashboard")
+            }
+            permissions.refresh()
+            coordinator.handleAppLaunchIfNeeded()
+        }
+        .sheet(isPresented: $coordinator.isSettingsPresented) {
+            SettingsSheetView(
+                engine: engine,
+                permissions: permissions,
+                selectedTab: $coordinator.settingsTab,
+                onStartCalibration: { coordinator.startCalibration() },
+                onStartVerification: { coordinator.startVerification() },
+                onRelaunchApp: { coordinator.relaunchApp() },
+                onDismiss: { coordinator.isSettingsPresented = false }
+            )
+        }
     }
 
-    private func headerBar(snap: TelemetrySnapshot) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(engine.isTracking ? Color.cyan.opacity(0.18) : Color.secondary.opacity(0.12))
-                    .frame(width: 40, height: 40)
-                Image(systemName: engine.isTracking ? "eye.fill" : "eye")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(engine.isTracking ? .cyan : .secondary)
-            }
+    // MARK: - Minimalist Consumer Home
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text("Sightline")
-                        .font(.system(size: 18, weight: .bold, design: .rounded))
-                    Text(engine.isModelLoaded ? snap.neuralBackendName : "Geometric Mode")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.cyan.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.cyan)
+    private var mainHomeView: some View {
+        let snap = engine.telemetry
+        let isAIShare = engine.isSkydiveModeEnabled
+        let accent = SightlineTheme.modeAccent(isAIShare: isAIShare)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                headerBar(snap: snap, accent: accent)
+
+                if !dismissedPermissionsTip && (!permissions.accessibilityGranted || !permissions.screenRecordingGranted) {
+                    optionalPermissionsBanner
                 }
-                Text(engine.isTracking
-                     ? String(format: "%.0f fps · %.1f ms neural · %@", snap.fps, snap.neuralMs, snap.statusMessage)
-                     : "Built-in webcam + screen-content Bayesian eye tracking")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
 
-            Spacer()
+                modePickerSection
 
-            Button(engine.isTracking ? "Stop" : "Start") {
-                permissions.refresh()
-                if engine.isTracking {
-                    engine.stopTracking()
-                } else if permissions.cameraGranted {
-                    engine.startTracking()
+                if isAIShare {
+                    aiShareControlsCard(snap: snap)
                 } else {
-                    permissions.requestCamera {
-                        engine.startTracking()
-                    }
+                    handsFreeControlsCard
                 }
+
+                calibrationFooterCard(snap: snap)
+            }
+            .padding(18)
+        }
+    }
+
+    // MARK: - Header
+
+    private func headerBar(snap: TelemetrySnapshot, accent: Color) -> some View {
+        let statusColor: Color = {
+            if !engine.isTracking { return .secondary }
+            if !snap.isFaceDetected { return .orange }
+            return accent
+        }()
+
+        return HStack(spacing: 12) {
+            SightlineBrandEmblem(
+                accent: accent,
+                isActive: engine.isTracking,
+                isAIShare: engine.isSkydiveModeEnabled,
+                size: 42
+            )
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text("Sightline")
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+
+                HStack(spacing: 6) {
+                    LiveStatusDot(
+                        color: statusColor,
+                        isPulsing: engine.isTracking && snap.isFaceDetected,
+                        size: 7
+                    )
+                    Text(SightlineCopy.liveStatusText(engine: engine))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                coordinator.toggleTracking()
+            } label: {
+                Label(
+                    engine.isTracking ? "Pause" : "Start",
+                    systemImage: engine.isTracking ? "pause.fill" : "play.fill"
+                )
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
             }
             .buttonStyle(.borderedProminent)
-            .tint(engine.isTracking ? .red : .cyan)
-            .disabled(isCalibrationPresented)
+            .tint(engine.isTracking ? Color.secondary.opacity(0.65) : accent)
+            .controlSize(.regular)
+            .disabled(coordinator.isCalibrationPresented)
+
+            Button {
+                coordinator.openSettings(tab: .general)
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 13.5))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help("Settings & Diagnostics (⌘,)")
         }
     }
 
-    @ViewBuilder
-    private var permissionsSection: some View {
-        if !permissions.cameraGranted || !permissions.accessibilityGranted || !permissions.screenRecordingGranted {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("macOS Permissions")
-                        .font(.caption.weight(.semibold))
+    // MARK: - Subtle Optional Permissions Tip
+
+    private var optionalPermissionsBanner: some View {
+        SightlineCard(borderColor: Color.orange.opacity(0.28), padding: 11) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.orange)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Unlock smarter snapping & clicking")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(missingPermissionsHint)
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Refresh") {
-                        permissions.refresh()
-                        engine.syncPermissionsAndOptionalServices()
-                    }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                    if !permissions.screenRecordingGranted || !permissions.accessibilityGranted {
-                        Button("Relaunch") {
-                            engine.stopTracking()
-                            engine.streamServer.stop()
-                            engine.calibrator.flushPendingDiskIO()
-                            permissions.relaunchApp()
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 6) {
+                    if !permissions.accessibilityGranted {
+                        Button("Accessibility") {
+                            permissions.requestAccessibility()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    } else if !permissions.screenRecordingGranted {
+                        Button("Screen") {
+                            permissions.requestScreenRecording()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                     }
-                }
-                HStack(spacing: 8) {
-                    permissionPill(
-                        title: "Camera",
-                        subtitle: "Required",
-                        granted: permissions.cameraGranted,
-                        action: { permissions.requestCamera() }
-                    )
-                    permissionPill(
-                        title: "Accessibility",
-                        subtitle: "UI Snapping & Clicks",
-                        granted: permissions.accessibilityGranted,
-                        action: permissions.requestAccessibility
-                    )
-                    permissionPill(
-                        title: "Screen Recording",
-                        subtitle: "Saliency & Glint",
-                        granted: permissions.screenRecordingGranted,
-                        action: permissions.requestScreenRecording
-                    )
-                }
-                if !permissions.screenRecordingGranted || !permissions.accessibilityGranted {
-                    Text("macOS requires quitting & relaunching Sightline after toggling Screen Recording (or toggling Accessibility off & back on after an app update).")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+
+                    Button {
+                        dismissedPermissionsTip = true
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss for now")
                 }
             }
-            .padding(12)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
         }
     }
 
-    private func permissionPill(title: String, subtitle: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                        .foregroundStyle(granted ? .green : .orange)
-                        .font(.caption)
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                }
-                Text(granted ? "Granted" : subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+    private var missingPermissionsHint: String {
+        switch (permissions.accessibilityGranted, permissions.screenRecordingGranted) {
+        case (false, false):
+            return "Enable Accessibility and Screen Access in Settings."
+        case (false, true):
+            return "Enable Accessibility so Sightline can snap & click buttons."
+        case (true, false):
+            return "Enable Screen Access for even higher gaze precision."
+        case (true, true):
+            return ""
+        }
+    }
+
+    // MARK: - Mode Picker
+
+    private var modePickerSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("MODE")
+                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                .tracking(0.6)
+                .foregroundStyle(.secondary)
+                .padding(.leading, 2)
+
+            HStack(spacing: 10) {
+                modeTile(
+                    title: "Hands-Free Mac",
+                    subtitle: "Highlight & click UI with your eyes",
+                    assetName: "ModeHandsFreeIcon",
+                    fallbackSymbol: "hand.point.up.left.fill",
+                    accent: SightlineTheme.handsFreeAccent,
+                    selected: !engine.isSkydiveModeEnabled,
+                    action: {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            engine.isSkydiveModeEnabled = false
+                        }
+                    }
+                )
+
+                modeTile(
+                    title: "Share Eyes with AI",
+                    subtitle: "Show your gaze to ChatGPT Skydive",
+                    assetName: "ModeAIShareIcon",
+                    fallbackSymbol: "sparkles",
+                    accent: SightlineTheme.aiShareAccent,
+                    selected: engine.isSkydiveModeEnabled,
+                    action: {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            engine.isSkydiveModeEnabled = true
+                        }
+                    }
+                )
             }
+        }
+    }
+
+    private func modeTile(
+        title: String,
+        subtitle: String,
+        assetName: String,
+        fallbackSymbol: String,
+        accent: Color,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .top) {
+                    SightlineFeatureIconBadge(
+                        assetName: assetName,
+                        fallbackSymbol: fallbackSymbol,
+                        accent: accent,
+                        isSelected: selected,
+                        size: 36
+                    )
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 15))
+                        .foregroundStyle(selected ? accent : Color.secondary.opacity(0.35))
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(13)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
             .background(
-                (granted ? Color.green : Color.orange).opacity(0.08),
-                in: RoundedRectangle(cornerRadius: 8)
+                selected ? accent.opacity(0.09) : Color(nsColor: .controlBackgroundColor),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(selected ? accent.opacity(0.65) : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 1)
             )
         }
         .buttonStyle(.plain)
     }
 
-    private func lookingAtCard(snap: TelemetrySnapshot, fused: FusedGazeState) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("CURRENTLY LOOKING AT")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(fused.motionState.rawValue.uppercased())
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
-            }
+    // MARK: - Hands-Free Mac Mode Controls
 
-            if let target = fused.snappedTarget {
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: iconForKind(target.kind))
-                        .font(.title3)
-                        .foregroundStyle(.mint)
-                        .frame(width: 28)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(target.title.isEmpty ? target.role : target.title)
-                            .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
-                        let wPt = target.frame.width.isFinite ? Int(max(0, min(100_000, target.frame.width.rounded()))) : 0
-                        let hPt = target.frame.height.isFinite ? Int(max(0, min(100_000, target.frame.height.rounded()))) : 0
-                        Text("\(target.appName) · \(target.kind.rawValue) · \(wPt)×\(hPt) pt")
-                            .font(.caption)
+    private var handsFreeControlsCard: some View {
+        SightlineCard {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Text("HANDS-FREE CONTROLS")
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .tracking(0.6)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("More…") {
+                        coordinator.openSettings(tab: .general)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+
+                controlRow(
+                    title: "On-screen focus highlight",
+                    subtitle: "Subtle ring around what you're looking at",
+                    isOn: $engine.isOverlayVisible
+                )
+
+                Divider()
+
+                controlRow(
+                    title: "Click with eyes",
+                    subtitle: "Press shortcut to click the highlighted item",
+                    shortcut: "⌥ Space",
+                    isOn: $engine.isOptionSpaceClickEnabled
+                )
+
+                Divider()
+
+                controlRow(
+                    title: "Jump cursor to gaze",
+                    subtitle: "Double-tap Option to move mouse to your eyes",
+                    shortcut: "⌥ ⌥",
+                    isOn: $engine.isGazeWarpEnabled
+                )
+
+                Divider()
+
+                controlRow(
+                    title: "Hold gaze to click",
+                    subtitle: String(format: "Look steadily for %.1fs to click automatically", engine.dwellClickSeconds),
+                    isOn: $engine.isDwellClickEnabled
+                )
+
+                Divider()
+
+                // Compact shortcut cheat-sheet
+                HStack(spacing: 12) {
+                    HStack(spacing: 5) {
+                        KeycapBadge("⌥ R")
+                        Text("Recenter")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 5) {
+                        KeycapBadge("⌥ Tab")
+                        Text("Next target")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text("\(Int(round(fused.snapConfidence * 100)))%")
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
-                        .foregroundStyle(.mint)
                 }
-            } else {
-                Text(snap.isFaceDetected ? "Open canvas / blank region (no hallucinated snap)" : "Start tracking to inspect gaze targets")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-
-            if let notice = engine.lastActionNotice {
-                Text(notice)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.cyan)
-            }
-
-            if let err = engine.lastError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                .padding(.top, 2)
             }
         }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
     }
 
-    private func skydiveContextSection(snap: TelemetrySnapshot) -> some View {
-        let skydiveAccent = Color(red: 1.0, green: 0.14, blue: 0.60)
-        let isLiveToSkydive = engine.isSkydiveModeEnabled && engine.isTracking && engine.isOverlayVisible
+    // MARK: - Share Eyes with AI (Skydive) Mode Controls
+
+    private func aiShareControlsCard(snap: TelemetrySnapshot) -> some View {
+        let isLive = engine.isTracking && engine.isOverlayVisible
         let pinned = snap.agentContext.pinnedFixation
 
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Image(systemName: "viewfinder")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(engine.isSkydiveModeEnabled ? skydiveAccent : .secondary)
-                Text("OPENAI SKYDIVE · LIVE EYE CONTEXT")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(isLiveToSkydive ? "LIVE TO SKYDIVE" : (engine.isSkydiveModeEnabled ? "ARMED" : "OFF"))
-                    .font(.caption2.weight(.heavy))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        (isLiveToSkydive ? skydiveAccent : Color.primary).opacity(isLiveToSkydive ? 0.18 : 0.07),
-                        in: Capsule()
+        return SightlineCard(borderColor: SightlineTheme.aiShareAccent.opacity(0.36), borderWidth: 1.2) {
+            VStack(alignment: .leading, spacing: 12) {
+                // Live broadcast pill banner
+                HStack(spacing: 10) {
+                    LiveStatusDot(
+                        color: isLive ? SightlineTheme.aiShareAccent : .secondary,
+                        isPulsing: isLive,
+                        size: 8
                     )
-                    .foregroundStyle(isLiveToSkydive ? skydiveAccent : .secondary)
-            }
-
-            Toggle(isOn: $engine.isSkydiveModeEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Share \"USER EYES\" Reticle with Skydive")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    Text("Shows a clean magenta USER EYES reticle to Skydive's live screen stream (no UI boxes or previous-look trail) and ignores Skydive's synthetic mouse clicks. Turn off for Zoom/screen shares.")
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(isLive ? "Live to AI Screen Share" : "AI Eye Marker Armed")
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(isLive ? SightlineTheme.aiShareAccent : .primary)
+                        Text(
+                            isLive
+                                ? "Your magenta eye marker is visible to ChatGPT Skydive. Switch modes before Zoom calls."
+                                : "Press Start to show your magenta eye marker to AI assistants."
+                        )
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-            }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    SightlineTheme.aiShareAccent.opacity(isLive ? 0.10 : 0.05),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
 
-            if engine.isSkydiveModeEnabled {
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Corner \"USER EYES\" Metadata Card (Optional App & Element Label)", isOn: $engine.showAgentTelemetryStrip)
-                    Toggle("Pin Eye Location Hotkey (Option + G Locks Spot While Talking)", isOn: $engine.isPinGazeHotkeyEnabled)
-                }
-                .font(.system(size: 12))
-                .padding(.leading, 4)
-
+                // Active pinned spot banner (only visible when user has pinned a gaze spot)
                 if let pinned {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Image(systemName: "pin.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(SightlineTheme.pinGold)
                         Text("Pinned: \(pinned.compactLabel)")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .lineLimit(1)
                         Spacer()
-                        Button("Unpin") { engine.clearPinnedGaze() }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                        Button("Unpin") {
+                            engine.clearPinnedGaze()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(SightlineTheme.pinGold.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
-            }
 
-            HStack(spacing: 8) {
-                Button {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(AgentGazeContext.skydiveCustomInstructions, forType: .string)
-                    engine.notifyUser("Copied! Paste once into ChatGPT → Skydive Settings → Custom Instructions")
-                } label: {
-                    Label("Copy One-Time Skydive Legend", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(engine.isSkydiveModeEnabled ? skydiveAccent : .cyan)
-                .controlSize(.small)
+                // One-click AI Instructions copy + Pin action
+                HStack(spacing: 8) {
+                    Button {
+                        SightlineCopy.copySkydiveInstructions(engine: engine)
+                        copiedInstructions = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                            copiedInstructions = false
+                        }
+                    } label: {
+                        Label(
+                            copiedInstructions ? "Copied Instructions!" : "Copy AI Instructions",
+                            systemImage: copiedInstructions ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(copiedInstructions ? SightlineTheme.successMint : SightlineTheme.aiShareAccent)
+                    .controlSize(.small)
 
-                Spacer()
-
-                if engine.isSkydiveModeEnabled {
-                    Button(pinned != nil ? "Unpin (⌥G)" : "Pin (⌥G)") {
+                    Button(pinned != nil ? "Unpin (⌥G)" : "Pin Spot (⌥G)") {
                         _ = engine.togglePinnedGaze()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!engine.isTracking)
+
+                    Spacer()
                 }
-            }
 
-            Text("Works automatically over live screen capture. Optionally paste the legend once into ChatGPT → Skydive Settings → Custom Instructions so it knows the magenta reticle is your eyes.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12).stroke(
-                engine.isSkydiveModeEnabled ? skydiveAccent.opacity(0.42) : Color.primary.opacity(0.08),
-                lineWidth: engine.isSkydiveModeEnabled ? 1.2 : 1
-            )
-        )
-    }
-
-    private func miniScreenRadar(snap: TelemetrySnapshot, fused: FusedGazeState) -> some View {
-        let dispW = max(1, snap.activeDisplay.frameTopLeft.width)
-        let dispH = max(1, snap.activeDisplay.frameTopLeft.height)
-        let aspect = dispW / dispH
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("LIVE SCREEN RADAR")
-                    .font(.caption2.weight(.bold))
+                Text("Paste the instructions once in ChatGPT → Skydive Settings → Custom Instructions.")
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
-                Spacer()
-                Button("Calibrate (15s)") { onStartCalibration() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(.cyan)
-                Button("Verify Accuracy") { onStartVerification() }
+
+                Divider()
+
+                controlRow(
+                    title: "Pin gaze spot hotkey",
+                    subtitle: "Press ⌥G to lock a target while speaking",
+                    shortcut: "⌥ G",
+                    isOn: $engine.isPinGazeHotkeyEnabled
+                )
+
+                Divider()
+
+                controlRow(
+                    title: "Show corner label",
+                    subtitle: "Shows the app & item name in the top corner",
+                    isOn: $engine.showAgentTelemetryStrip
+                )
+            }
+        }
+    }
+
+    // MARK: - Calibration Footer Card
+
+    private func calibrationFooterCard(snap: TelemetrySnapshot) -> some View {
+        let quality = CalibrationQuality.evaluate(snapshot: snap)
+
+        return SightlineCard(padding: 13) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(quality.color)
+                    .frame(width: 9, height: 9)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(quality.headline)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    Text(quality.detailText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if engine.isTracking && snap.fused.isCalibrated {
+                    Button {
+                        _ = engine.recenterDriftAtCurrentCursor()
+                    } label: {
+                        Text("Recenter")
+                            .font(.system(size: 12, weight: .medium))
+                    }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!fused.isCalibrated)
+                    .help("Look at your cursor and press ⌥R to quickly nudge accuracy back into place")
+                }
+
+                Button {
+                    coordinator.startCalibration()
+                } label: {
+                    Text(snap.fused.isCalibrated ? "Recalibrate" : "Calibrate")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(SightlineTheme.handsFreeAccent)
+                .controlSize(.small)
+                .disabled(coordinator.isCalibrationPresented)
             }
+        }
+    }
 
-            GeometryReader { geo in
-                let sx = geo.size.width / dispW
-                let sy = geo.size.height / dispH
-
-                Canvas { ctx, size in
-                    ctx.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 8),
-                             with: .color(Color.black.opacity(0.86)))
-
-                    // Subtle 3x3 calibration grid lines
-                    for i in 1...2 {
-                        let gx = size.width * CGFloat(i) / 3.0
-                        let gy = size.height * CGFloat(i) / 3.0
-                        var p = Path()
-                        p.move(to: CGPoint(x: gx, y: 0)); p.addLine(to: CGPoint(x: gx, y: size.height))
-                        p.move(to: CGPoint(x: 0, y: gy)); p.addLine(to: CGPoint(x: size.width, y: gy))
-                        ctx.stroke(p, with: .color(Color.white.opacity(0.08)), lineWidth: 1)
-                    }
-
-                    if snap.isFaceDetected &&
-                        fused.filteredRawPoint.x.isFinite &&
-                        fused.filteredRawPoint.y.isFinite &&
-                        fused.fusedPoint.x.isFinite &&
-                        fused.fusedPoint.y.isFinite &&
-                        fused.sigmaX.isFinite &&
-                        fused.sigmaY.isFinite {
-                        let rx = fused.filteredRawPoint.x * sx
-                        let ry = fused.filteredRawPoint.y * sy
-                        let fx = fused.fusedPoint.x * sx
-                        let fy = fused.fusedPoint.y * sy
-
-                        let unc = CGRect(
-                            x: rx - fused.sigmaX * sx,
-                            y: ry - fused.sigmaY * sy,
-                            width: fused.sigmaX * 2 * sx,
-                            height: fused.sigmaY * 2 * sy
-                        )
-                        ctx.stroke(Path(ellipseIn: unc), with: .color(.cyan.opacity(0.45)), lineWidth: 1)
-
-                        if let t = fused.snappedTarget {
-                            let r = CGRect(
-                                x: t.frame.minX * sx,
-                                y: t.frame.minY * sy,
-                                width: max(4, t.frame.width * sx),
-                                height: max(4, t.frame.height * sy)
-                            )
-                            ctx.fill(Path(roundedRect: r, cornerRadius: 3), with: .color(.mint.opacity(0.25)))
-                            ctx.stroke(Path(roundedRect: r, cornerRadius: 3), with: .color(.mint), lineWidth: 1.5)
-                        }
-
-                        ctx.fill(Path(ellipseIn: CGRect(x: fx - 4.5, y: fy - 4.5, width: 9, height: 9)),
-                                 with: .color(fused.snappedTarget != nil ? .mint : .cyan))
+    private func controlRow(
+        title: String,
+        subtitle: String,
+        shortcut: String? = nil,
+        isOn: Binding<Bool>
+    ) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium))
+                    if let shortcut {
+                        KeycapBadge(shortcut)
                     }
                 }
-            }
-            .aspectRatio(aspect, contentMode: .fit)
-            .frame(maxHeight: 170)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
-        }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
-    }
-
-    private func metricsGrid(snap: TelemetrySnapshot, fused: FusedGazeState) -> some View {
-        let accuracyLabel: String = {
-            if let rep = snap.lastVerification {
-                return String(format: "%.2f° (%.1f cm)", rep.meanErrorDegrees, rep.meanErrorCM)
-            }
-            if let loo = snap.looErrorDegrees {
-                return String(format: "~%.2f° LOO", loo)
-            }
-            return "Uncalibrated"
-        }()
-
-        let sigmaDeg = snap.activeDisplay.cmToDegrees(
-            snap.activeDisplay.pointsToCM(CGPoint(x: fused.sigmaX, y: fused.sigmaY)) * 0.707,
-            viewingDistanceCM: snap.viewingDistanceCM
-        )
-
-        return LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-            statBox(title: "Raw Accuracy", value: accuracyLabel)
-            statBox(title: "Uncertainty (1σ)", value: String(format: "±%.2f°", sigmaDeg))
-            statBox(title: "Viewing Distance", value: String(format: "%.0f cm", snap.viewingDistanceCM))
-            statBox(title: "Calibration Pts", value: "\(snap.explicitCalibrationCount) + \(snap.implicitCalibrationCount) click")
-            statBox(title: "Screen Targets", value: "\(snap.candidateTargetCount) active")
-            statBox(title: "Reading Drift Y", value: String(format: "%+.0f pt", fused.readingVerticalDriftPt))
-        }
-    }
-
-    private func statBox(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(9)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.07), lineWidth: 1))
-    }
-
-    private var controlsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("INTELLIGENCE & INTERACTION")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.secondary)
-
-            Toggle("Screen-Content Bayesian Fusion (Accessibility + Saliency + Reading Lines)", isOn: $engine.isScreenFusionEnabled)
-            Toggle("Continual Pre-Click Self-Calibration (Learns silently from normal clicks)", isOn: $engine.isImplicitCalibrationEnabled)
-            Toggle("Floating Accessibility Focus Ring & HUD", isOn: $engine.isOverlayVisible)
-            Toggle("Show All Detected UI Elements (Accessibility Map)", isOn: $engine.showAccessibilityElementMap)
-                .disabled(!engine.isOverlayVisible)
-            Toggle("Show ±1σ Webcam Uncertainty Ring", isOn: $engine.showUncertaintyEllipse)
-                .disabled(!engine.isOverlayVisible)
-            Toggle("MAGIC Pointing (Double-tap Option to warp cursor to gaze)", isOn: $engine.isGazeWarpEnabled)
-            Toggle("Hands-Free Click (Option + Space clicks highlighted UI element)", isOn: $engine.isOptionSpaceClickEnabled)
-            Toggle("Candidate Disambiguation (Option + Tab cycles nearby elements)", isOn: $engine.isCandidateCycleEnabled)
-            Toggle("Dwell-to-Click (0.9s fixation automatically clicks interactive controls)", isOn: $engine.isDwellClickEnabled)
-            Toggle("Gentle Edge Gaze-Scroll", isOn: $engine.isGazeScrollEnabled)
-            let clientCount = engine.streamServer.connectedClientCount
-            Toggle(
-                "Local WebSocket Stream (ws://127.0.0.1:18421 · \(clientCount) \(clientCount == 1 ? "client" : "clients"))",
-                isOn: $engine.isWebSocketEnabled
-            )
-
-            Divider()
-
-            HStack(spacing: 8) {
-                Button("Recenter Drift (⌥R)") { _ = engine.recenterDriftAtCurrentCursor() }
-                    .buttonStyle(.bordered)
-                    .disabled(!engine.isTracking || !engine.telemetry.fused.isCalibrated)
-                Button("Warp Cursor") { engine.warpCursorToCurrentGaze() }
-                    .buttonStyle(.bordered)
-                    .disabled(!engine.isTracking)
-                Spacer()
-                Button("Reset Calibration", role: .destructive) { engine.resetCalibration() }
-                    .buttonStyle(.bordered)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
-        .font(.system(size: 12.5))
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
-    }
-
-    private func iconForKind(_ kind: ScreenTargetKind) -> String {
-        switch kind {
-        case .button: return "capsule.fill"
-        case .link: return "link"
-        case .tab: return "rectangle.topthird.inset.filled"
-        case .textField: return "character.cursor.ibeam"
-        case .textLine: return "text.alignleft"
-        case .menuItem: return "menubar.rectangle"
-        case .listRow: return "list.bullet"
-        case .imageOrVideo: return "photo"
-        case .visualSaliencyPeak: return "sparkles"
-        case .motionTransient: return "bolt.fill"
-        case .genericControl: return "uiwindow.split.2x1"
-        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
     }
 }

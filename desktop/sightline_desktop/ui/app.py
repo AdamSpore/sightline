@@ -136,7 +136,7 @@ class SightlineDesktopApp:
         prefs = self._engine.prefs
         is_cal = self._engine.telemetry.fused.is_calibrated
 
-        self._tray.setIcon(make_sightline_icon(active=tracking))
+        self._tray.setIcon(make_sightline_icon(active=tracking, ai_share=prefs.skydive_mode))
         self._act_toggle.setText("Stop Eye Tracking" if tracking else "Start Eye Tracking")
         self._act_toggle.setDisabled(cal_open)
         self._act_cal_prec.setDisabled(cal_open)

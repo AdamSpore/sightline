@@ -5,6 +5,7 @@ import SightlineCore
 
 @main
 struct SightlineApp: App {
+    @NSApplicationDelegateAdaptor(SightlineAppDelegate.self) private var appDelegate
     @StateObject private var coordinator = AppCoordinator()
 
     var body: some Scene {
@@ -12,82 +13,50 @@ struct SightlineApp: App {
             ControlDashboardView(
                 engine: coordinator.engine,
                 permissions: coordinator.permissions,
-                isCalibrationPresented: coordinator.isCalibrationPresented,
-                onStartCalibration: { coordinator.startCalibration() },
-                onStartVerification: { coordinator.startVerification() }
+                coordinator: coordinator
             )
+            .onAppear {
+                let coord = coordinator
+                appDelegate.onReopenRequested = { [weak coord] in
+                    coord?.showDashboardWindow()
+                }
+            }
         }
-        .defaultSize(width: 520, height: 690)
+        .defaultSize(width: 432, height: 590)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    coordinator.showDashboardWindow()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                        coordinator.openSettings(tab: .general)
+                    }
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
 
         MenuBarExtra {
-            MenuBarMenuView(engine: coordinator.engine, coordinator: coordinator)
+            MenuBarPopoverView(engine: coordinator.engine, coordinator: coordinator)
         } label: {
-            Image(systemName: coordinator.isTrackingActive ? "eye.circle.fill" : "eye.circle")
+            Image(nsImage: SightlineMenuBarIcon.image(
+                isTracking: coordinator.isTrackingActive,
+                isAIShare: coordinator.isAIShareActive
+            ))
         }
+        .menuBarExtraStyle(.window)
     }
 }
 
-private struct MenuBarMenuView: View {
-    @ObservedObject var engine: SightlineEngine
-    @ObservedObject var coordinator: AppCoordinator
-    @Environment(\.openWindow) private var openWindow
+/// Handles Dock icon clicks cleanly when the main control window has tucked into the menu bar.
+final class SightlineAppDelegate: NSObject, NSApplicationDelegate {
+    var onReopenRequested: (() -> Void)?
 
-    var body: some View {
-        Button(engine.isTracking ? "Stop Eye Tracking" : "Start Eye Tracking") {
-            coordinator.toggleTracking()
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            onReopenRequested?()
         }
-        .disabled(coordinator.isCalibrationPresented)
-        Button("Calibrate (15s)…") {
-            coordinator.startCalibration()
-        }
-        .disabled(coordinator.isCalibrationPresented)
-        Button("Verify Accuracy…") {
-            coordinator.startVerification()
-        }
-        .disabled(coordinator.isCalibrationPresented || !engine.telemetry.fused.isCalibrated)
-        Button("Recenter Drift at Cursor (⌥R)") {
-            _ = engine.recenterDriftAtCurrentCursor()
-        }
-        .disabled(!engine.isTracking || !engine.telemetry.fused.isCalibrated)
-
-        Divider()
-
-        Toggle("Skydive Mode (Share Eyes with AI)", isOn: $engine.isSkydiveModeEnabled)
-        Button(engine.telemetry.agentContext.pinnedFixation != nil ? "Unpin Eye Target (⌥G)" : "Pin Eye Target for Skydive (⌥G)") {
-            _ = engine.togglePinnedGaze()
-        }
-        .disabled(!engine.isTracking || !engine.isSkydiveModeEnabled)
-        Button("Copy Skydive Custom Instructions") {
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(AgentGazeContext.skydiveCustomInstructions, forType: .string)
-            engine.notifyUser("Copied! Paste into ChatGPT → Skydive Settings → Custom Instructions")
-        }
-
-        Divider()
-
-        Toggle("Floating Accessibility Focus Ring", isOn: $engine.isOverlayVisible)
-        Toggle("Show All Detected UI Elements", isOn: $engine.showAccessibilityElementMap)
-        Toggle("Screen-Content Fusion", isOn: $engine.isScreenFusionEnabled)
-        Toggle("Pre-Click Self-Calibration", isOn: $engine.isImplicitCalibrationEnabled)
-        Toggle("Option+Space Click Element", isOn: $engine.isOptionSpaceClickEnabled)
-        Toggle("Option+Tab Cycle Candidates", isOn: $engine.isCandidateCycleEnabled)
-        Toggle("Dwell-to-Click (0.9s)", isOn: $engine.isDwellClickEnabled)
-        Toggle("Double-Option Cursor Warp", isOn: $engine.isGazeWarpEnabled)
-
-        Divider()
-
-        Button("Open Sightline Dashboard") {
-            NSApp.activate(ignoringOtherApps: true)
-            openWindow(id: "dashboard")
-        }
-        Button("Quit Sightline") {
-            engine.stopTracking()
-            engine.streamServer.stop()
-            engine.calibrator.flushPendingDiskIO()
-            NSApp.terminate(nil)
-        }
-        .keyboardShortcut("q")
+        return true
     }
 }
 
@@ -95,17 +64,29 @@ private struct MenuBarMenuView: View {
 final class AppCoordinator: ObservableObject {
     let engine = SightlineEngine()
     let permissions = PermissionsManager()
+
     @Published var isTrackingActive: Bool = false
+    @Published var isAIShareActive: Bool = false
     @Published private(set) var isCalibrationPresented: Bool = false
+    @Published var isOnboardingRequired: Bool = false
+    @Published var isSettingsPresented: Bool = false
+    @Published var settingsTab: SightlineSettingsTab = .general
 
     private let hudController = GazeOverlayHUDController()
     private let calibrationController = CalibrationOverlayController()
     private var cancellables = Set<AnyCancellable>()
+    private var hasHandledInitialLaunch = false
+    private weak var dashboardWindow: NSWindow?
+    private var openWindowHandler: (() -> Void)?
 
     init() {
         engine.$isTracking
             .receive(on: RunLoop.main)
             .assign(to: &$isTrackingActive)
+
+        engine.$isSkydiveModeEnabled
+            .receive(on: RunLoop.main)
+            .assign(to: &$isAIShareActive)
 
         Publishers.CombineLatest3(engine.$isTracking, engine.$isOverlayVisible, engine.$isSkydiveModeEnabled)
             .receive(on: RunLoop.main)
@@ -153,6 +134,81 @@ final class AppCoordinator: ObservableObject {
             .store(in: &cancellables)
     }
 
+    // MARK: - Window Registration & Launch Orchestration
+
+    func registerDashboardWindow(_ window: NSWindow?) {
+        guard let window else { return }
+        dashboardWindow = window
+    }
+
+    func registerOpenWindowAction(_ action: @escaping () -> Void) {
+        openWindowHandler = action
+    }
+
+    /// Always begins Sightline with calibration as soon as Camera permission is ready.
+    /// If Camera permission is not yet granted, the main window cleanly presents OnboardingPermissionsView
+    /// so macOS's Camera permission prompt is never obscured by a full-screen overlay.
+    func handleAppLaunchIfNeeded() {
+        guard !hasHandledInitialLaunch else { return }
+        hasHandledInitialLaunch = true
+        permissions.refresh()
+
+        guard permissions.cameraGranted else {
+            isOnboardingRequired = true
+            return
+        }
+
+        isOnboardingRequired = false
+        DispatchQueue.main.async { [weak self] in
+            self?.startCalibration(isAutoLaunch: true)
+        }
+    }
+
+    func completeOnboardingAndCalibrate() {
+        permissions.refresh()
+        if permissions.cameraGranted {
+            isOnboardingRequired = false
+            startCalibration(isAutoLaunch: true)
+        } else {
+            permissions.requestCamera { [weak self] in
+                guard let self else { return }
+                self.isOnboardingRequired = false
+                self.startCalibration(isAutoLaunch: true)
+            }
+        }
+    }
+
+    private func resolvedDashboardWindow() -> NSWindow? {
+        if let dashboardWindow { return dashboardWindow }
+        let found = NSApp.windows.first { win in
+            win.title == "Sightline" && !(win is NSPanel)
+        }
+        if let found { dashboardWindow = found }
+        return found
+    }
+
+    func showDashboardWindow(openWindow: OpenWindowAction? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let openWindow {
+            openWindow(id: "dashboard")
+        } else if let openWindowHandler {
+            openWindowHandler()
+        }
+        resolvedDashboardWindow()?.makeKeyAndOrderFront(nil)
+    }
+
+    func hideDashboardWindow() {
+        isSettingsPresented = false
+        resolvedDashboardWindow()?.orderOut(nil)
+    }
+
+    func openSettings(tab: SightlineSettingsTab = .general) {
+        settingsTab = tab
+        isSettingsPresented = true
+    }
+
+    // MARK: - Tracking & Calibration Flows
+
     func toggleTracking() {
         guard !isCalibrationPresented else { return }
         permissions.refresh()
@@ -167,18 +223,23 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    func startCalibration() {
+    func startCalibration(precision: Bool? = nil, isAutoLaunch: Bool = false) {
         guard !isCalibrationPresented else { return }
+        let usePrecision = precision ?? engine.preferPrecisionCalibration
+        if let precision {
+            engine.preferPrecisionCalibration = precision
+        }
+        let mode: CalibrationSessionMode = usePrecision ? .precisionCalibration : .quickCalibration
         permissions.refresh()
         // Request macOS Camera TCC permission BEFORE showing the `.screenSaver`-level overlay
         // so the system permission dialog is never hidden behind our full-screen calibration window!
         if !permissions.cameraGranted {
             permissions.requestCamera { [weak self] in
-                self?.presentCalibrationOverlay(mode: .fullCalibration)
+                self?.presentCalibrationOverlay(mode: mode, isAutoLaunch: isAutoLaunch)
             }
             return
         }
-        presentCalibrationOverlay(mode: .fullCalibration)
+        presentCalibrationOverlay(mode: mode, isAutoLaunch: isAutoLaunch)
     }
 
     func startVerification() {
@@ -186,22 +247,78 @@ final class AppCoordinator: ObservableObject {
         permissions.refresh()
         if !permissions.cameraGranted {
             permissions.requestCamera { [weak self] in
-                self?.presentCalibrationOverlay(mode: .accuracyVerification)
+                self?.presentCalibrationOverlay(mode: .accuracyVerification, isAutoLaunch: false)
             }
             return
         }
-        presentCalibrationOverlay(mode: .accuracyVerification)
+        presentCalibrationOverlay(mode: .accuracyVerification, isAutoLaunch: false)
     }
 
-    private func presentCalibrationOverlay(mode: CalibrationSessionMode) {
+    func relaunchApp() {
+        engine.stopTracking()
+        engine.streamServer.stop()
+        engine.calibrator.flushPendingDiskIO()
+        permissions.relaunchApp()
+    }
+
+    func quitApp() {
+        hudController.close()
+        calibrationController.close()
+        engine.stopTracking()
+        engine.streamServer.stop()
+        engine.calibrator.flushPendingDiskIO()
+        NSApp.terminate(nil)
+    }
+
+    private func presentCalibrationOverlay(mode: CalibrationSessionMode, isAutoLaunch: Bool) {
         guard !isCalibrationPresented else { return }
         engine.refreshDisplayMetrics()
+        isSettingsPresented = false
         isCalibrationPresented = true
         hudController.close()
-        calibrationController.present(engine: engine, mode: mode) { [weak self] in
+        // Hide the main window behind the full-screen calibration overlay so completing into
+        // the menu bar never flashes the dashboard window underneath.
+        resolvedDashboardWindow()?.orderOut(nil)
+        calibrationController.present(
+            engine: engine,
+            mode: mode,
+            isAutoLaunch: isAutoLaunch
+        ) { [weak self] outcome in
             guard let self else { return }
             self.isCalibrationPresented = false
-            self.hudController.updateVisibility(engine: self.engine, visible: self.engine.isOverlayVisible)
+            self.handleCalibrationDismiss(outcome)
+        }
+    }
+
+    private func handleCalibrationDismiss(_ outcome: CalibrationDismissOutcome) {
+        switch outcome {
+        case .completedHideToMenuBar:
+            if !engine.isTracking {
+                engine.startTracking()
+            }
+            if !engine.isOverlayVisible {
+                engine.isOverlayVisible = true
+            }
+            hudController.updateVisibility(engine: engine, visible: engine.isOverlayVisible)
+            hideDashboardWindow()
+
+        case .completedOpenControls:
+            if !engine.isTracking {
+                engine.startTracking()
+            }
+            hudController.updateVisibility(engine: engine, visible: engine.isOverlayVisible)
+            showDashboardWindow()
+
+        case .skippedUsePrevious:
+            if !engine.isTracking {
+                engine.startTracking()
+            }
+            hudController.updateVisibility(engine: engine, visible: engine.isOverlayVisible)
+            showDashboardWindow()
+
+        case .cancelled:
+            hudController.updateVisibility(engine: engine, visible: engine.isOverlayVisible)
+            showDashboardWindow()
         }
     }
 }

@@ -2447,4 +2447,155 @@ final class SightlineCoreTests: XCTestCase {
         XCTAssertEqual(sacc.state, .saccade)
         XCTAssertEqual(Double(sacc.point.x), 1105.0, accuracy: 1.0)
     }
+
+    // MARK: - 23. Precision 25-Point (5x5) Calibration, Multi-Pose Head Shift & Warmup Readiness
+
+    @MainActor
+    func testPrecision25PointCalibrationMultiPoseShiftAndEngineReadiness() {
+        let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("sightline-prec25-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let cal = PersonalCalibrator(profileURL: tmpURL)
+        let disp = DisplayMetrics(
+            displayID: 1,
+            frameTopLeft: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            physicalSizeMM: CGSize(width: 344, height: 222),
+            backingScaleFactor: 2.0
+        )
+
+        // Realistic physically consistent v6 forward model: vertical eyelid S-curve + 3D head turn + lateral lean fx
+        func makeV6Obs(
+            tx: Double, ty: Double,
+            headYaw: Double = 0.0, headPitch: Double = 0.0,
+            faceCenterX: Double = 0.50,
+            t: TimeInterval
+        ) -> GazeObservation {
+            let ux = tx - 0.5
+            let uy = ty - 0.5
+            let distCM = 58.0
+            let screenXCM = ux * 34.4
+            let screenYCM = ty * 22.2
+            // Real pinhole head displacement in cm (70 deg horizontal FOV -> 2 * 58 * tan(35°) ≈ 81.2 cm)
+            let headXCM = (faceCenterX - 0.5) * 81.2
+            let trueYawDeg = atan2(screenXCM - headXCM, distCM) * 180.0 / .pi
+            // Eyelid vertical S-curve nonlinearity near top/bottom edges
+            let truePitchDeg = -atan2(screenYCM, distCM) * 180.0 / .pi - 2.4 * (uy * uy * uy) * 18.0
+            let yawEff = trueYawDeg + 2.2 // personal kappa offset
+            let pitchEff = truePitchDeg - 1.5
+            // Perspective-normalized 3D ray intersection back onto screen plane (cm)
+            let rayXCM = headXCM + distCM * tan(yawEff * .pi / 180.0)
+            let rayYCM = distCM * tan((-pitchEff) * .pi / 180.0)
+            let visX = (trueYawDeg / 34.0) * 0.26 - headYaw * 0.14
+            let visY = uy * 0.20 + 0.03 * (uy * uy * uy) - headPitch * 0.12
+            return GazeObservation(
+                timestamp: t,
+                headPose: HeadPose(
+                    yaw: headYaw, pitch: headPitch, roll: 0.0,
+                    faceCenterX: faceCenterX, faceCenterY: 0.50,
+                    faceWidthNorm: 0.26, estimatedDistanceCM: distCM
+                ),
+                eyeFeatures: EyePatchFeatures(
+                    leftIrisOffset: CGPoint(x: visX * 0.9, y: visY * 0.9),
+                    rightIrisOffset: CGPoint(x: visX * 0.9, y: visY * 0.9),
+                    leftVisionPupilOffset: CGPoint(x: visX, y: visY),
+                    rightVisionPupilOffset: CGPoint(x: visX, y: visY),
+                    cornealReflectionOffset: CGPoint(x: -visX * 0.1, y: -visY * 0.1),
+                    leftEAR: 0.28 - uy * 0.06,
+                    rightEAR: 0.28 - uy * 0.06,
+                    upperLidOffset: -0.22 + uy * 0.14,
+                    isBlinking: false,
+                    irisConfidence: 0.95
+                ),
+                neural: NeuralGazeOutput(
+                    yawDeg: yawEff - headYaw * 16.0, pitchDeg: pitchEff - headPitch * 14.0,
+                    eyeYawDeg: yawEff * 0.98 - headYaw * 16.0, eyePitchDeg: pitchEff * 0.98 - headPitch * 14.0,
+                    trYawDeg: yawEff * 1.01 - headYaw * 16.0, trPitchDeg: pitchEff * 1.01 - headPitch * 14.0,
+                    rayScreenXCM: rayXCM, rayScreenYCM: rayYCM,
+                    trRayScreenXCM: rayXCM, trRayScreenYCM: rayYCM,
+                    hasTransformerModel: true,
+                    yawStdDeg: 2.5, pitchStdDeg: 2.8
+                )
+            )
+        }
+
+        // Build exact 5x5 Precision grid (25 dots x 6 frames) + head_tilt + head_pose_shift
+        let cols = [0.05, 0.275, 0.50, 0.725, 0.95]
+        let rows = [0.05, 0.275, 0.50, 0.725, 0.94]
+        var samples: [CalibrationSample] = []
+        var t = 1.0
+        var dotIdx = 0
+        for ry in rows {
+            for cx in cols {
+                for _ in 0..<6 {
+                    let obs = makeV6Obs(tx: cx, ty: ry, t: t)
+                    samples.append(CalibrationSample(
+                        timestamp: t, features: obs.buildFeatureVector(), poseVector: obs.poseVector,
+                        targetNorm: CGPoint(x: cx, y: ry), weight: 1.35, source: .explicitDot,
+                        groupID: String(format: "prec_%02d", dotIdx)
+                    ))
+                    t += 0.05
+                }
+                dotIdx += 1
+            }
+        }
+        // Stage 2: 4-direction head turn samples (`head_tilt`)
+        for (hy, hp) in [(-0.14, 0.0), (-0.08, 0.0), (0.08, 0.0), (0.14, 0.0), (0.0, 0.07), (0.0, -0.07), (-0.11, 0.05), (0.11, -0.05)] {
+            let obs = makeV6Obs(tx: 0.5, ty: 0.5, headYaw: hy, headPitch: hp, t: t)
+            samples.append(CalibrationSample(
+                timestamp: t, features: obs.buildFeatureVector(), poseVector: obs.poseVector,
+                targetNorm: CGPoint(x: 0.5, y: 0.5), weight: 0.45, source: .explicitDot,
+                groupID: "head_tilt"
+            ))
+            t += 0.08
+        }
+        // Stage 3: Lateral posture shift samples (`head_pose_shift`) — must NOT be trimmed by stationary MAD!
+        for fx in [0.46, 0.475, 0.49, 0.51, 0.525, 0.54] {
+            let obs = makeV6Obs(tx: 0.5, ty: 0.5, faceCenterX: fx, t: t)
+            samples.append(CalibrationSample(
+                timestamp: t, features: obs.buildFeatureVector(), poseVector: obs.poseVector,
+                targetNorm: CGPoint(x: 0.5, y: 0.5), weight: 0.45, source: .explicitDot,
+                groupID: "head_pose_shift"
+            ))
+            t += 0.08
+        }
+
+        cal.replaceExplicitSamples(samples)
+        XCTAssertTrue(cal.isFitted)
+        XCTAssertEqual(cal.explicitCount, samples.count, "Neither stationary clean dots nor head_pose_shift lean samples should be trimmed")
+
+        // Verify genuinely disjoint held-out targets (including under unseen head turn + lateral lean!)
+        let unseenChecks: [(Double, Double, Double, Double, Double)] = [
+            (0.17, 0.17, 0.0, 0.0, 0.50),
+            (0.83, 0.17, 0.09, -0.04, 0.50),
+            (0.83, 0.82, -0.08, 0.04, 0.50),
+            (0.17, 0.82, 0.0, 0.0, 0.535),
+            (0.62, 0.39, 0.05, 0.02, 0.465)
+        ]
+        var totalDeg = 0.0
+        for (ux, uy, hy, hp, fx) in unseenChecks {
+            let obs = makeV6Obs(tx: ux, ty: uy, headYaw: hy, headPitch: hp, faceCenterX: fx, t: t)
+            let pred = cal.predict(observation: obs, display: disp)
+            let targetPt = CGPoint(x: ux * disp.frameTopLeft.width, y: uy * disp.frameTopLeft.height)
+            let cm = disp.pointsToCM(CGPoint(x: pred.rawPoint.x - targetPt.x, y: pred.rawPoint.y - targetPt.y))
+            totalDeg += disp.cmToDegrees(cm, viewingDistanceCM: 58.0)
+            t += 0.05
+        }
+        let meanDeg = totalDeg / Double(unseenChecks.count)
+        XCTAssertLessThan(meanDeg, 0.75, "25-pt Precision + multi-pose calibration must achieve < 0.75 deg on disjoint unseen targets & poses (got \(meanDeg))")
+
+        // Verify SightlineEngine cold-start readiness guards & preferPrecisionCalibration persistence
+        let suiteName = "com.sightline.test.prec25.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let eng1 = SightlineEngine(userDefaults: defaults)
+        XCTAssertTrue(eng1.preferPrecisionCalibration, "Precision 25-pt calibration should be enabled by default")
+        XCTAssertFalse(eng1.hasFreshFaceObservation(), "Fresh face observation must be false before camera frames arrive")
+        XCTAssertNil(eng1.latestLiveHeadPose(), "Live head pose must be nil before camera frames arrive")
+
+        eng1.preferPrecisionCalibration = false
+        let eng2 = SightlineEngine(userDefaults: defaults)
+        XCTAssertFalse(eng2.preferPrecisionCalibration, "Calibration preset preference must persist in UserDefaults")
+    }
 }

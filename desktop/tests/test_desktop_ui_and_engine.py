@@ -39,6 +39,10 @@ def qt_app():
 def test_icon_rendering_and_ico_png_export(qt_app, tmp_path: Path):
     pm = render_sightline_pixmap(128, active=True)
     assert pm.width() == 128 and pm.height() == 128
+    pm_paused = render_sightline_pixmap(64, active=False)
+    assert pm_paused.width() == 64 and pm_paused.height() == 64
+    pm_ai = render_sightline_pixmap(128, active=True, ai_share=True)
+    assert pm_ai.width() == 128 and pm_ai.height() == 128
     png_path, ico_path = export_icon_files(tmp_path)
     assert png_path.is_file() and png_path.stat().st_size > 1000
     assert ico_path.is_file() and ico_path.stat().st_size > 1000

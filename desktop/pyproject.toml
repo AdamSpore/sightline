@@ -35,3 +35,6 @@ sightline-gui = "sightline_desktop.__main__:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["sightline_desktop*"]
+
+[tool.setuptools.package-data]
+"sightline_desktop.ui" = ["assets/*.png"]

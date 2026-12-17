@@ -510,14 +510,18 @@ public final class PersonalCalibrator: @unchecked Sendable {
 
     // MARK: - Per-Dot Robust Outlier Trimming
 
+    private func isHeadPoseGroup(_ groupKey: String) -> Bool {
+        groupKey == "head_tilt" || groupKey.hasPrefix("head_pose")
+    }
+
     /// Removes transient blink-edge or saccade-lag outlier frames within each stationary calibration dot.
     private func trimOutliersByDotGroup(_ samples: [CalibrationSample]) -> [CalibrationSample] {
         guard !samples.isEmpty else { return [] }
-        // Group stationary explicit dots (skip trimming head_tilt where feature variance is intentional).
+        // Group stationary explicit dots (skip trimming head_tilt / head_pose_* where pose variance is intentional).
         var groupedIndices: [String: [Int]] = [:]
         for (idx, s) in samples.enumerated() where s.source == .explicitDot {
             let gid = dotGroupKey(for: s)
-            if gid == "head_tilt" { continue }
+            if isHeadPoseGroup(gid) { continue }
             groupedIndices[gid, default: []].append(idx)
         }
 
@@ -601,19 +605,21 @@ public final class PersonalCalibrator: @unchecked Sendable {
         let floors = physicalStdFloors(dim: dim)
 
         // 0. Partition stationary fixed-dot groups and compute balanced + MAC-Gaze time-decayed sample weights:
-        //    - Cap total `head_tilt` weight to 1.5x one dot so head-turn frames decouple pose without
-        //      overwhelming the 13 spatial grid dots.
+        //    - Cap total head-pose decoupling weight (`head_tilt` / `head_pose_*`) proportionally so
+        //      head-turn + posture-shift frames cleanly decouple 6DoF pose without overwhelming grid dots.
         //    - Apply exponential time-decay (20-min tau, 0.25 floor) to implicit samples so recent clicks
         //      and typing carets smoothly absorb lighting & posture drift (arXiv:2505.22769).
         var fixedDotGroups: [(key: String, indices: [Int], target: CGPoint)] = []
         var groupMap: [String: [Int]] = [:]
+        var headPoseGroups: [String: [Int]] = [:]
         var headTiltIndices: [Int] = []
         var latestImplicitTS: TimeInterval = 0.0
         for (i, s) in all.enumerated() {
             if s.source == .explicitDot {
                 let key = dotGroupKey(for: s)
-                if key == "head_tilt" {
+                if isHeadPoseGroup(key) {
                     headTiltIndices.append(i)
+                    headPoseGroups[key, default: []].append(i)
                 } else {
                     groupMap[key, default: []].append(i)
                 }
@@ -628,17 +634,21 @@ public final class PersonalCalibrator: @unchecked Sendable {
         }
 
         var effWeights = all.map(\.weight)
-        if !headTiltIndices.isEmpty && fixedDotGroups.count >= 4 {
+        if !headPoseGroups.isEmpty && fixedDotGroups.count >= 4 {
             let dotWeightSum = fixedDotGroups.reduce(0.0) { acc, g in
                 acc + g.indices.reduce(0.0) { $0 + effWeights[$1] }
             }
             let meanDotWeight = dotWeightSum / Double(fixedDotGroups.count)
-            let rawHeadTiltWeight = headTiltIndices.reduce(0.0) { $0 + effWeights[$1] }
-            let maxHeadTiltWeight = max(1.0, meanDotWeight * 1.5)
-            if rawHeadTiltWeight > maxHeadTiltWeight {
-                let scale = maxHeadTiltWeight / rawHeadTiltWeight
-                for idx in headTiltIndices {
-                    effWeights[idx] *= scale
+            // Cap each head-pose decoupling group (e.g. `head_tilt` rotations & `head_pose_shift` lean)
+            // independently to 1.5x one dot so neither crowds out the other nor overwhelms the spatial grid.
+            let maxPerPoseGroupWeight = max(1.0, meanDotWeight * 1.5)
+            for (_, idxs) in headPoseGroups {
+                let rawGroupWeight = idxs.reduce(0.0) { $0 + effWeights[$1] }
+                if rawGroupWeight > maxPerPoseGroupWeight {
+                    let scale = maxPerPoseGroupWeight / rawGroupWeight
+                    for idx in idxs {
+                        effWeights[idx] *= scale
+                    }
                 }
             }
         }
@@ -780,7 +790,19 @@ public final class PersonalCalibrator: @unchecked Sendable {
         var byTotal = [Double](repeating: 0, count: dim)
         accumulateNormalEquations(indices: Array(0..<n), samples: all, weights: effWeights, Z: Z, dim: dim, G: &gTotal, bx: &bxTotal, by: &byTotal)
 
-        let baseLambdas = groupBaseLambdas(dim: dim, sampleCount: n)
+        var baseLambdas = groupBaseLambdas(dim: dim, sampleCount: n)
+        // If explicit lateral posture-shift calibration excited fx meaningfully (>= 3.5% frame span),
+        // ease the fx ridge penalty slightly so the model can learn personal 3D head-translation compensation.
+        if let shiftIdxs = headPoseGroups["head_pose_shift"], shiftIdxs.count >= 4 {
+            let fxIdx = isV6Layout ? 40 : (hasModernLayout ? 23 : -1)
+            if fxIdx > 0 && fxIdx < dim {
+                let fxs = shiftIdxs.map { all[$0].features[fxIdx] }
+                let span = (fxs.max() ?? 0) - (fxs.min() ?? 0)
+                if span >= 0.035 {
+                    baseLambdas[fxIdx] *= 0.40
+                }
+            }
+        }
 
         // 5. Auto-tune (lambdaScale, noiseAlpha) INDEPENDENTLY for X and Y via EXACT Leave-One-Dot-Out CV
         // when >= 5 dot groups exist. Uses ONE shared Cholesky factor per grid point to solve both axes!
@@ -797,10 +819,15 @@ public final class PersonalCalibrator: @unchecked Sendable {
             cachedGroupStats.reserveCapacity(fixedDotGroups.count)
             for g in fixedDotGroups {
                 var idxs = g.indices
-                // Prevent center head-tilt frames from leaking when holding out the center dot (0.5, 0.5).
-                let isCenter = hypot(Double(g.target.x) - 0.5, Double(g.target.y) - 0.5) < 0.08
-                if isCenter && !headTiltIndices.isEmpty {
-                    idxs.append(contentsOf: headTiltIndices)
+                // Prevent co-located head-pose frames from leaking when holding out that spatial dot.
+                if !headTiltIndices.isEmpty {
+                    let matchingPose = headTiltIndices.filter { pIdx in
+                        let pt = all[pIdx].targetNorm
+                        return hypot(Double(pt.x - g.target.x), Double(pt.y - g.target.y)) < 0.08
+                    }
+                    if !matchingPose.isEmpty {
+                        idxs.append(contentsOf: matchingPose)
+                    }
                 }
                 var gG = [Double](repeating: 0, count: dim * dim)
                 var gBx = [Double](repeating: 0, count: dim)
@@ -809,7 +836,11 @@ public final class PersonalCalibrator: @unchecked Sendable {
                 cachedGroupStats.append((gG, gBx, gBy, gw))
             }
 
-            let lambdaGrid = [0.25, 0.8, 2.2, 6.0]
+            // When calibrated with a dense 5x5 precision grid (>= 18 dots), include a lower regularization
+            // candidate (0.15) so LODO CV can unlock sharper nonlinear/embedding fits if held-out error improves.
+            let lambdaGrid = fixedDotGroups.count >= 18
+                ? [0.15, 0.5, 1.8, 5.5]
+                : [0.25, 0.8, 2.2, 6.0]
             let noiseGrid = noiseDoF > 0 ? [0.25, 1.0, 3.0, 8.0] : [0.0]
             var bestObjectiveX = Double.greatestFiniteMagnitude
             var bestObjectiveY = Double.greatestFiniteMagnitude

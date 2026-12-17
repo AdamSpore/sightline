@@ -711,7 +711,8 @@ class ControlDashboardWindow(QMainWindow):
         try:
             prefs = self._engine.prefs
             tracking = self._engine.is_tracking
-            self._logo_lbl.setPixmap(render_sightline_pixmap(40, active=tracking))
+            self._logo_lbl.setPixmap(render_sightline_pixmap(40, active=tracking, ai_share=prefs.skydive_mode))
+            self.setWindowIcon(make_sightline_icon(active=True, ai_share=prefs.skydive_mode))
             self._start_btn.setText("Stop" if tracking else "Start")
             self._start_btn.setObjectName("primaryRed" if tracking else "primaryCyan")
             self._start_btn.style().unpolish(self._start_btn)
