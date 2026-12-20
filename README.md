@@ -2,19 +2,19 @@
 
 Look at an icon in the Dock and say **“Open this app.”** Sightline shows Skydive which icon you mean. It estimates where you’re looking using your laptop’s built-in camera and runs the eye tracking on your device. You don’t need a separate eye tracker.
 
-**[Download the Mac demo source (ZIP)](https://github.com/AdamSpore/sightline/archive/refs/tags/macos-moving-dot-demo.zip)** · [Install with Git](#build--install) · [Windows and Linux](desktop/README.md)
+**[Download Sightline for Mac (DMG, 35 MB)](https://github.com/AdamSpore/sightline/releases/download/v0.1.0/Sightline-0.1.0-arm64.dmg)** · [Release notes and checksum](https://github.com/AdamSpore/sightline/releases/tag/v0.1.0) · [Windows and Linux](desktop/README.md)
 
 ## Run the Mac demo
 
-The demo uses **one moving dot** on an Apple silicon Mac running macOS 14 or later. You’ll need Xcode with its command line tools. The Mac models are included. Windows and Linux use fixed targets.
+You need an **Apple silicon Mac with macOS 14 or later** and a webcam. The DMG includes the app and its models. You don’t need Xcode. Windows and Linux use fixed calibration targets.
 
-1. Download the ZIP above and unzip it. Quit Sightline if it’s already running.
-2. Open Terminal, type `cd` followed by a space, drag the unzipped folder into the window, then press Return.
-3. Run the following command to build and open the app. This replaces any existing copy at `/Applications/Sightline.app`.
+**First launch:** This build is ad hoc signed and hasn’t been notarized by Apple. Gatekeeper blocks it by default. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445) before deciding whether to open it.
 
-```bash
-bash scripts/build_app.sh && open /Applications/Sightline.app
-```
+1. [Download the DMG](https://github.com/AdamSpore/sightline/releases/download/v0.1.0/Sightline-0.1.0-arm64.dmg) and open it. Quit any running copy of Sightline.
+2. Drag **Sightline** onto **Applications** in the disk image, then eject the disk image.
+3. Open **Sightline** from Applications. If macOS can’t verify the developer, only proceed if you trust this download. After the first attempt, **System Settings → Privacy & Security → Open Anyway** may be available for Sightline.
+
+Prefer to build it yourself? [Download the demo source (ZIP)](https://github.com/AdamSpore/sightline/archive/refs/tags/macos-moving-dot-demo.zip) or [install with Git](#build--install) using Xcode and its command line tools.
 
 ### Calibrate with the moving dot
 
