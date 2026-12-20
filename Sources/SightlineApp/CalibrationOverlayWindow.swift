@@ -4,12 +4,11 @@ import AVFoundation
 import SightlineCore
 
 enum CalibrationSessionMode: Equatable {
-    case quickCalibration
-    case precisionCalibration
+    case smoothPursuitCalibration
     case accuracyVerification
 
     var isCalibration: Bool {
-        self == .quickCalibration || self == .precisionCalibration
+        self == .smoothPursuitCalibration
     }
 }
 
@@ -21,8 +20,11 @@ enum CalibrationDismissOutcome: Equatable {
 }
 
 /// Full-screen interactive calibration & held-out accuracy verification window.
-/// Preserves Sightline's full fixation-gated, pose-novelty-sampled calibration pipeline
-/// while presenting a calm, consumer-friendly onboarding and completion flow.
+/// Main calibration flow uses Sightline's research-backed Hybrid Smooth-Pursuit Calibration:
+/// 1. Cold-start webcam warmup & live-face gate
+/// 2. 120Hz silky cosine-eased full-screen smooth glide (~27s) with predictive look-ahead path preview
+///    and 9 brief stationary anchor micro-pauses (auto-solving exact camera+pipeline+human lag Δt*)
+/// 3. Seamless center continuation into pose-novelty-sampled 4-direction head turn + gentle lateral lean
 @MainActor
 final class CalibrationOverlayController {
     private var window: KeyableBorderlessWindow?
@@ -67,10 +69,30 @@ final class CalibrationOverlayController {
             cleanupAndDismiss(.cancelled)
         }
 
+        let dispH = max(200.0, Double(screen.frame.height))
+        let notchH = Double(screen.safeAreaInsets.top)
+        let hasNotch = notchH > 1.0
+        let menuBarCenterY = CGFloat(
+            hasNotch
+                ? max(0.014, min(0.024, (notchH * 0.5) / dispH))
+                : max(0.014, min(0.022, 16.0 / dispH))
+        )
+        let notchDipY = CGFloat(
+            hasNotch
+                ? max(0.048, min(0.068, (notchH + 18.0) / dispH))
+                : Double(menuBarCenterY)
+        )
+        let displayTrajectory = SmoothPursuitTrajectory(
+            hasCameraNotch: hasNotch,
+            menuBarCenterNormY: menuBarCenterY,
+            notchDipNormY: notchDipY
+        )
+
         let view = CalibrationSessionView(
             engine: engine,
             initialMode: mode,
             isAutoLaunch: isAutoLaunch,
+            trajectory: displayTrajectory,
             onClose: cleanupAndDismiss
         )
         let hosting = NSHostingView(rootView: view)
@@ -87,7 +109,6 @@ final class CalibrationOverlayController {
     func updateFrameForDisplayChange(engine: SightlineEngine) {
         guard let win = window else { return }
         guard let screen = GeometryUtils.screen(for: engine.telemetry.activeDisplay.displayID) else {
-            // Tracked display vanished; cancel cleanly rather than stranding an offscreen modal overlay.
             engine.cancelCalibrationOrVerification()
             let handler = dismissHandler
             dismissHandler = nil
@@ -128,22 +149,31 @@ private struct CalibrationSessionView: View {
     @ObservedObject var engine: SightlineEngine
     let initialMode: CalibrationSessionMode
     let isAutoLaunch: Bool
+    let trajectory: SmoothPursuitTrajectory
     let onClose: (CalibrationDismissOutcome) -> Void
 
     enum Phase {
         case intro
         case warmup
-        case dotGrid
-        case innerDiamond
+        case smoothPursuit
         case headTiltCenter
         case postureShiftCenter
         case verifyGrid
         case complete
     }
 
-    @State private var selectedMode: CalibrationSessionMode
+    // 5 genuinely held-out unseen targets strictly disjoint from the smooth-pursuit path & anchors.
+    private let verifyPoints: [CGPoint] = [
+        CGPoint(x: 0.17, y: 0.17),
+        CGPoint(x: 0.83, y: 0.17),
+        CGPoint(x: 0.83, y: 0.82),
+        CGPoint(x: 0.17, y: 0.82),
+        CGPoint(x: 0.62, y: 0.39)
+    ]
+
     @State private var phase: Phase = .intro
-    @State private var dotIndex: Int = 0
+    @State private var pursuitStartHostTime: TimeInterval = 0
+    @State private var hudBarAtBottom: Bool = false
     @State private var targetNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @State private var progress: Double = 0
     @State private var overallProgress: Double = 0
@@ -158,6 +188,7 @@ private struct CalibrationSessionView: View {
     @State private var leanRightDone: Bool = false
     @State private var headDeltaFX: Double = 0
     @State private var capturedCount: Int = 0
+    @State private var pursuitSummary: SmoothPursuitBuildResult? = nil
     @State private var instruction: String = ""
     @State private var warmupHint: String? = nil
     @State private var verificationReport: VerificationReport?
@@ -165,83 +196,9 @@ private struct CalibrationSessionView: View {
     @State private var didEndSessionCleanly: Bool = false
     @State private var activeRunMode: CalibrationSessionMode?
 
-    init(
-        engine: SightlineEngine,
-        initialMode: CalibrationSessionMode,
-        isAutoLaunch: Bool,
-        onClose: @escaping (CalibrationDismissOutcome) -> Void
-    ) {
-        self.engine = engine
-        self.initialMode = initialMode
-        self.isAutoLaunch = isAutoLaunch
-        self.onClose = onClose
-        _selectedMode = State(initialValue: initialMode)
-    }
-
-    // Quick 9-point outer & center grid reaching close to Menu Bar (y=0.05), Dock (y=0.94), and side edges.
-    private let quickGridPoints: [CGPoint] = [
-        CGPoint(x: 0.50, y: 0.50),
-        CGPoint(x: 0.06, y: 0.05),
-        CGPoint(x: 0.50, y: 0.05),
-        CGPoint(x: 0.94, y: 0.05),
-        CGPoint(x: 0.94, y: 0.50),
-        CGPoint(x: 0.94, y: 0.94),
-        CGPoint(x: 0.50, y: 0.94),
-        CGPoint(x: 0.06, y: 0.94),
-        CGPoint(x: 0.06, y: 0.50)
-    ]
-
-    // Quick 4 interior diamond targets (zero pursuit phase lag)
-    private let innerDiamondPoints: [CGPoint] = [
-        CGPoint(x: 0.50, y: 0.28),
-        CGPoint(x: 0.76, y: 0.50),
-        CGPoint(x: 0.50, y: 0.72),
-        CGPoint(x: 0.24, y: 0.50)
-    ]
-
-    // Precision 25-point (5x5) serpentine grid starting at center:
-    // 5 full vertical rows (0.05, 0.275, 0.50, 0.725, 0.94) x 5 horizontal columns (0.05, 0.275, 0.50, 0.725, 0.95)
-    private let precisionGridPoints: [CGPoint] = [
-        CGPoint(x: 0.500, y: 0.500),
-        CGPoint(x: 0.050, y: 0.050),
-        CGPoint(x: 0.275, y: 0.050),
-        CGPoint(x: 0.500, y: 0.050),
-        CGPoint(x: 0.725, y: 0.050),
-        CGPoint(x: 0.950, y: 0.050),
-        CGPoint(x: 0.950, y: 0.275),
-        CGPoint(x: 0.725, y: 0.275),
-        CGPoint(x: 0.500, y: 0.275),
-        CGPoint(x: 0.275, y: 0.275),
-        CGPoint(x: 0.050, y: 0.275),
-        CGPoint(x: 0.050, y: 0.500),
-        CGPoint(x: 0.275, y: 0.500),
-        CGPoint(x: 0.725, y: 0.500),
-        CGPoint(x: 0.950, y: 0.500),
-        CGPoint(x: 0.950, y: 0.725),
-        CGPoint(x: 0.725, y: 0.725),
-        CGPoint(x: 0.500, y: 0.725),
-        CGPoint(x: 0.275, y: 0.725),
-        CGPoint(x: 0.050, y: 0.725),
-        CGPoint(x: 0.050, y: 0.940),
-        CGPoint(x: 0.275, y: 0.940),
-        CGPoint(x: 0.500, y: 0.940),
-        CGPoint(x: 0.725, y: 0.940),
-        CGPoint(x: 0.950, y: 0.940)
-    ]
-
-    // 5 genuinely held-out unseen targets strictly disjoint from BOTH 13-pt and 25-pt grids.
-    private let verifyPoints: [CGPoint] = [
-        CGPoint(x: 0.17, y: 0.17),
-        CGPoint(x: 0.83, y: 0.17),
-        CGPoint(x: 0.83, y: 0.82),
-        CGPoint(x: 0.17, y: 0.82),
-        CGPoint(x: 0.62, y: 0.39)
-    ]
-
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // Soft ambient radial glow on intro & completion cards
                 if phase == .intro || phase == .complete {
                     RadialGradient(
                         colors: [
@@ -261,9 +218,11 @@ private struct CalibrationSessionView: View {
                 } else if phase == .complete {
                     completionCard
                         .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                } else if phase == .smoothPursuit {
+                    smoothPursuitStageView(in: geo.size)
                 } else {
-                    activeTargetView(in: geo.size)
-                    activeHudBar
+                    activeStaticTargetView(in: geo.size)
+                    activeHudBar(placeAtBottom: targetNorm.y < 0.45, liveInstruction: instruction, liveProgress: overallProgress, isLocked: isFixationLocked)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -280,9 +239,136 @@ private struct CalibrationSessionView: View {
         .ignoresSafeArea()
     }
 
-    // MARK: - Active Fixation Target & Minimalist Guidance Bar
+    // MARK: - 120 Hz Silky Smooth-Pursuit Stage (Zero SwiftUI Animation Lag!)
 
-    private func activeTargetView(in size: CGSize) -> some View {
+    private func smoothPursuitStageView(in size: CGSize) -> some View {
+        TimelineView(.animation) { _ in
+            let elapsed = max(0.0, ProcessInfo.processInfo.systemUptime - pursuitStartHostTime)
+            let st = trajectory.state(at: elapsed)
+            let px = st.point.x * size.width
+            let py = st.point.y * size.height
+            let activeColor: Color = st.isPaused ? SightlineTheme.successMint : SightlineTheme.handsFreeAccent
+            let barProgress = 0.03 + 0.77 * st.overallProgress
+            let liveLabel: String = {
+                if st.isPaused {
+                    return "Hold steady on the white center dot"
+                }
+                if st.point.y <= trajectory.notchDipNormY + 0.012 {
+                    return "Sweeping the top Menu Bar — follow the white pinpoint"
+                }
+                if st.overallProgress > 0.72 {
+                    return "Almost there — follow the gliding dot across center"
+                }
+                return "Follow the gliding dot with your eyes — keep your head relaxed"
+            }()
+
+            // Hysteretic HUD dodging so the bar stays calm instead of bouncing near the midline
+            let placeAtBottom: Bool = {
+                if st.point.y < 0.34 { return true }
+                if st.point.y > 0.64 { return false }
+                return hudBarAtBottom
+            }()
+
+            ZStack {
+                // Predictive look-ahead path ribbon + subtle trailing comet wake (drawn at 120 Hz)
+                Canvas { ctx, canvasSize in
+                    // Subtle fading trailing wake behind the dot (~0.28s)
+                    if elapsed > 0.04 {
+                        let wakeSteps = 10
+                        let wakeDur = min(0.28, elapsed)
+                        var prevPt: CGPoint? = nil
+                        for i in 0..<wakeSteps {
+                            let frac = Double(i) / Double(wakeSteps - 1) // 0 = oldest, 1 = dot
+                            let t = elapsed - wakeDur * (1.0 - frac)
+                            let pNorm = trajectory.state(at: t).point
+                            let p = CGPoint(x: pNorm.x * canvasSize.width, y: pNorm.y * canvasSize.height)
+                            if let prev = prevPt {
+                                var seg = Path()
+                                seg.move(to: prev)
+                                seg.addLine(to: p)
+                                ctx.stroke(
+                                    seg,
+                                    with: .color(SightlineTheme.handsFreeAccent.opacity(0.22 * frac * frac)),
+                                    style: StrokeStyle(lineWidth: 2.0 + 3.0 * frac, lineCap: .round)
+                                )
+                            }
+                            prevPt = p
+                        }
+                    }
+
+                    // Faint predictive look-ahead curve (~0.68s ahead) so human smooth pursuit
+                    // shifts from reactive to predictive mode (slashing turn lag!)
+                    let aheadPts = trajectory.previewPath(from: elapsed, lookAheadSeconds: 0.68, steps: 16)
+                    if aheadPts.count >= 2 {
+                        for i in 1..<aheadPts.count {
+                            let frac = Double(i) / Double(aheadPts.count - 1)
+                            let fade = (1.0 - frac) * (1.0 - frac)
+                            let p0 = CGPoint(x: aheadPts[i - 1].x * canvasSize.width, y: aheadPts[i - 1].y * canvasSize.height)
+                            let p1 = CGPoint(x: aheadPts[i].x * canvasSize.width, y: aheadPts[i].y * canvasSize.height)
+                            var seg = Path()
+                            seg.move(to: p0)
+                            seg.addLine(to: p1)
+                            ctx.stroke(
+                                seg,
+                                with: .color(Color.white.opacity(0.24 * fade)),
+                                style: StrokeStyle(lineWidth: 1.8, lineCap: .round, dash: [4, 5])
+                            )
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+
+                // Exact zero-lag visual target orb (no `.animation` modifier on position!)
+                ZStack {
+                    let ringDiameter: CGFloat = st.isPaused
+                        ? CGFloat(44.0 - 16.0 * st.pauseProgress)
+                        : 38.0
+
+                    Circle()
+                        .fill(activeColor.opacity(st.isPaused ? 0.26 : 0.16))
+                        .frame(width: ringDiameter + 10, height: ringDiameter + 10)
+                        .blur(radius: 4)
+
+                    Circle()
+                        .stroke(activeColor.opacity(0.32), lineWidth: 2.0)
+                        .frame(width: ringDiameter, height: ringDiameter)
+
+                    if st.isPaused && st.pauseProgress > 0.02 {
+                        Circle()
+                            .trim(from: 0, to: CGFloat(min(1.0, st.pauseProgress)))
+                            .stroke(SightlineTheme.successMint, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: ringDiameter, height: ringDiameter)
+                    }
+
+                    Circle()
+                        .fill(activeColor)
+                        .frame(width: 15, height: 15)
+                        .shadow(color: activeColor.opacity(0.85), radius: 10)
+
+                    // Crisp 4.5 pt foveal white pinpoint lock target
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 4.5, height: 4.5)
+                }
+                .position(x: px, y: py)
+
+                activeHudBar(
+                    placeAtBottom: placeAtBottom,
+                    liveInstruction: liveLabel,
+                    liveProgress: barProgress,
+                    isLocked: st.isPaused
+                )
+            }
+            .onChange(of: placeAtBottom) { _, newVal in
+                hudBarAtBottom = newVal
+            }
+        }
+    }
+
+    // MARK: - Static Target (Warmup, Head-Turn, Posture-Lean & Accuracy Verification)
+
+    private func activeStaticTargetView(in size: CGSize) -> some View {
         let px = targetNorm.x * size.width
         let py = targetNorm.y * size.height
         let isPoseStage = (phase == .headTiltCenter || phase == .postureShiftCenter)
@@ -292,8 +378,7 @@ private struct CalibrationSessionView: View {
 
         return ZStack {
             if phase == .headTiltCenter {
-                // Compact on-dot 4-quadrant progress halo (28 pt radius — zero peripheral pull!)
-                // keeps eyes 100% locked on the center white pinpoint while turning head.
+                // Compact on-dot 4-quadrant progress halo (zero peripheral pull!)
                 Circle()
                     .trim(from: 0.39, to: 0.61)
                     .stroke(
@@ -329,7 +414,6 @@ private struct CalibrationSessionView: View {
                         style: StrokeStyle(lineWidth: 4.0, lineCap: .round)
                     )
                     .frame(width: 60, height: 60)
-                // Tight inner head-pose bead stays inside the 22 pt center zone
                 Circle()
                     .fill(SightlineTheme.handsFreeAccent.opacity(0.90))
                     .frame(width: 7, height: 7)
@@ -338,7 +422,6 @@ private struct CalibrationSessionView: View {
                         y: CGFloat(max(-22.0, min(22.0, -headDeltaPitch * 260.0)))
                     )
             } else if phase == .postureShiftCenter {
-                // Compact on-dot left/right lateral posture-lean halo (zero off-center eye pull!)
                 Circle()
                     .trim(from: 0.36, to: 0.64)
                     .stroke(
@@ -360,20 +443,17 @@ private struct CalibrationSessionView: View {
                         style: StrokeStyle(lineWidth: 4.2, lineCap: .round)
                     )
                     .frame(width: 60, height: 60)
-                // Horizontal posture bead inside center ring
                 Circle()
                     .fill(SightlineTheme.handsFreeAccent.opacity(0.92))
                     .frame(width: 7, height: 7)
                     .offset(x: CGFloat(max(-22.0, min(22.0, headDeltaFX * 520.0))), y: 0)
             }
 
-            // Soft outer glow halo
             Circle()
                 .fill(activeColor.opacity(isFixationLocked ? 0.22 : 0.12))
                 .frame(width: 50 - 10 * progress, height: 50 - 10 * progress)
                 .blur(radius: 4)
 
-            // Shrinking capture ring + circular progress fill
             Circle()
                 .stroke(activeColor.opacity(0.26), lineWidth: 2.0)
                 .frame(width: 42 - 14 * progress, height: 42 - 14 * progress)
@@ -386,13 +466,11 @@ private struct CalibrationSessionView: View {
                     .frame(width: 42 - 14 * progress, height: 42 - 14 * progress)
             }
 
-            // Core target dot
             Circle()
                 .fill(activeColor)
                 .frame(width: 15, height: 15)
                 .shadow(color: activeColor.opacity(0.85), radius: 10)
 
-            // High-contrast foveal white pinpoint
             Circle()
                 .fill(Color.white)
                 .frame(width: 4.5, height: 4.5)
@@ -402,19 +480,22 @@ private struct CalibrationSessionView: View {
         .animation(.linear(duration: 0.06), value: progress)
     }
 
-    private var activeHudBar: some View {
-        // Dynamically dodge top-row (y=0.05) and bottom-row (y=0.94) calibration dots
-        let placeBarAtBottom = targetNorm.y < 0.45
-        return VStack {
-            if placeBarAtBottom { Spacer() }
+    private func activeHudBar(
+        placeAtBottom: Bool,
+        liveInstruction: String,
+        liveProgress: Double,
+        isLocked: Bool
+    ) -> some View {
+        VStack {
+            if placeAtBottom { Spacer() }
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 10) {
                         Circle()
-                            .fill(isFixationLocked ? SightlineTheme.successMint : SightlineTheme.handsFreeAccent)
+                            .fill(isLocked ? SightlineTheme.successMint : SightlineTheme.handsFreeAccent)
                             .frame(width: 8, height: 8)
-                        Text(instruction)
+                        Text(liveInstruction)
                             .font(.system(size: 14.5, weight: .medium, design: .rounded))
                             .foregroundStyle(.white)
 
@@ -437,7 +518,7 @@ private struct CalibrationSessionView: View {
                         Text(hint)
                             .font(.system(size: 12))
                             .foregroundStyle(.white.opacity(0.70))
-                    } else if overallProgress > 0 {
+                    } else if liveProgress > 0 {
                         GeometryReader { barGeo in
                             ZStack(alignment: .leading) {
                                 Capsule()
@@ -450,11 +531,10 @@ private struct CalibrationSessionView: View {
                                             endPoint: .trailing
                                         )
                                     )
-                                    .frame(width: max(6, barGeo.size.width * CGFloat(min(1.0, overallProgress))))
+                                    .frame(width: max(6, barGeo.size.width * CGFloat(min(1.0, liveProgress))))
                             }
                         }
                         .frame(height: 3.5)
-                        .animation(.easeOut(duration: 0.20), value: overallProgress)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -491,7 +571,7 @@ private struct CalibrationSessionView: View {
             .padding(.horizontal, 28)
             .padding(.vertical, 24)
 
-            if !placeBarAtBottom { Spacer() }
+            if !placeAtBottom { Spacer() }
         }
     }
 
@@ -517,12 +597,10 @@ private struct CalibrationSessionView: View {
     // MARK: - Intro Welcome Card
 
     private var introCard: some View {
-        let isCal = selectedMode.isCalibration
-        let isPrecision = (selectedMode == .precisionCalibration)
+        let isCal = initialMode.isCalibration
         let hasPreviousCalibration = engine.calibrator.isFitted
 
         return VStack(spacing: 20) {
-            // Emblem & Title
             VStack(spacing: 10) {
                 ZStack {
                     Circle()
@@ -546,50 +624,28 @@ private struct CalibrationSessionView: View {
 
                 Text(
                     isCal
-                        ? "Sit comfortably facing your screen and follow each glowing dot with your eyes."
-                        : "Look steadily at 5 quick test dots to measure how accurate your calibration is."
+                        ? "Follow one smooth gliding dot around your screen (~30s). It pauses briefly at the edges and finishes with a quick head turn."
+                        : "Look steadily at 5 unseen test dots to measure how accurate your calibration is."
                 )
                 .font(.system(size: 13.5))
                 .foregroundStyle(.white.opacity(0.76))
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 400)
+                .frame(maxWidth: 410)
             }
 
-            // Two friendly calibration mode tiles
             if isCal {
-                HStack(spacing: 12) {
-                    calibrationPresetTile(
-                        title: "Quick",
-                        duration: "~15 sec",
-                        subtitle: "13 dots · Fast everyday tune-up",
-                        assetName: "CalQuickIcon",
-                        fallbackSymbol: "bolt.fill",
-                        selected: !isPrecision,
-                        action: {
-                            selectedMode = .quickCalibration
-                            engine.preferPrecisionCalibration = false
-                        }
-                    )
-                    calibrationPresetTile(
-                        title: "Precision",
-                        duration: "~30 sec",
-                        subtitle: "25 dots · Best corners & head turns",
-                        assetName: "CalPrecisionIcon",
-                        fallbackSymbol: "scope",
-                        selected: isPrecision,
-                        action: {
-                            selectedMode = .precisionCalibration
-                            engine.preferPrecisionCalibration = true
-                        }
-                    )
+                // Clean 3-step Smooth-Glide Journey Preview
+                HStack(spacing: 10) {
+                    journeyStepPill(step: "1", title: "Smooth Glide", detail: "Menu bar + full screen")
+                    journeyStepPill(step: "2", title: "Head Turn", detail: "← → ↑ ↓ · ~3s")
+                    journeyStepPill(step: "3", title: "Gentle Lean", detail: "← Left / Right →")
                 }
             }
 
-            // Friendly 3-item posture tip strip
             HStack(spacing: 18) {
                 tipItem(icon: "sun.max.fill", text: "Even lighting")
-                tipItem(icon: "person.crop.rectangle", text: "Sit naturally")
-                tipItem(icon: "eye.fill", text: "Follow the white center")
+                tipItem(icon: "person.crop.rectangle", text: "Keep head still on glide")
+                tipItem(icon: "eye.fill", text: "Track white pinpoint")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
@@ -603,13 +659,12 @@ private struct CalibrationSessionView: View {
                     .frame(maxWidth: 410)
             }
 
-            // Primary CTA + subtle secondary escape hatches
             VStack(spacing: 10) {
                 Button {
                     startFlow()
                 } label: {
                     HStack(spacing: 8) {
-                        Text(isCal ? "Start Calibration" : "Start Accuracy Check")
+                        Text(isCal ? "Start Smooth Calibration" : "Start Accuracy Check")
                             .font(.system(size: 15, weight: .semibold, design: .rounded))
                         Image(systemName: "arrow.right")
                             .font(.system(size: 13, weight: .bold))
@@ -644,7 +699,7 @@ private struct CalibrationSessionView: View {
             }
         }
         .padding(32)
-        .frame(width: 472)
+        .frame(width: 484)
         .background(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.92), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -653,60 +708,31 @@ private struct CalibrationSessionView: View {
         .shadow(color: .black.opacity(0.55), radius: 34, y: 12)
     }
 
-    private func calibrationPresetTile(
-        title: String,
-        duration: String,
-        subtitle: String,
-        assetName: String,
-        fallbackSymbol: String,
-        selected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 8) {
-                    SightlineFeatureIconBadge(
-                        assetName: assetName,
-                        fallbackSymbol: fallbackSymbol,
-                        accent: SightlineTheme.handsFreeAccent,
-                        isSelected: selected,
-                        size: 30
-                    )
-                    Text(title)
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Text(duration)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(selected ? SightlineTheme.handsFreeAccent : .white.opacity(0.65))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            (selected ? SightlineTheme.handsFreeAccent : Color.white).opacity(selected ? 0.18 : 0.09),
-                            in: Capsule()
-                        )
-                }
-                Text(subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.68))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+    private func journeyStepPill(step: String, title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(step)
+                    .font(.system(size: 10, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.black)
+                    .frame(width: 17, height: 17)
+                    .background(SightlineTheme.handsFreeAccent, in: Circle())
+                Text(title)
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
             }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                selected ? SightlineTheme.handsFreeAccent.opacity(0.14) : Color.white.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(
-                        selected ? SightlineTheme.handsFreeAccent.opacity(0.85) : Color.white.opacity(0.12),
-                        lineWidth: selected ? 1.5 : 1
-                    )
-            )
+            Text(detail)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.white.opacity(0.64))
+                .lineLimit(1)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.white.opacity(0.11), lineWidth: 1)
+        )
     }
 
     private func tipItem(icon: String, text: String) -> some View {
@@ -723,7 +749,7 @@ private struct CalibrationSessionView: View {
     // MARK: - Celebratory Completion Card
 
     private var completionCard: some View {
-        let effectiveMode = activeRunMode ?? selectedMode
+        let effectiveMode = activeRunMode ?? initialMode
         let runSucceeded: Bool = effectiveMode.isCalibration
             ? (capturedCount >= 12 && engine.calibrator.isFitted)
             : (verificationReport != nil)
@@ -776,6 +802,20 @@ private struct CalibrationSessionView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(quality.color.opacity(0.14), in: Capsule())
+
+                    if let summary = pursuitSummary {
+                        Text(
+                            String(
+                                format: "Smooth glide · %d clean samples across %d screen zones · %.0f ms lag auto-aligned",
+                                summary.samples.count,
+                                summary.occupiedSpatialBins,
+                                summary.estimatedLagMs
+                            )
+                        )
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.top, 2)
+                    }
                 } else {
                     Text(
                         effectiveMode.isCalibration
@@ -789,7 +829,6 @@ private struct CalibrationSessionView: View {
                 }
             }
 
-            // Inline Mode Selector right on calibration completion so the user can dive right in!
             if runSucceeded {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("ACTIVE MODE")
@@ -829,7 +868,6 @@ private struct CalibrationSessionView: View {
                     .frame(maxWidth: 390)
             }
 
-            // Primary & secondary actions
             VStack(spacing: 10) {
                 if runSucceeded {
                     Button {
@@ -900,7 +938,7 @@ private struct CalibrationSessionView: View {
             }
         }
         .padding(32)
-        .frame(width: 468)
+        .frame(width: 472)
         .background(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.92), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -966,7 +1004,7 @@ private struct CalibrationSessionView: View {
         .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    // MARK: - Calibration & Verification Sequence Execution (Preserved Core Timing & Logic)
+    // MARK: - Calibration & Verification Execution
 
     private func startFlow() {
         if !engine.isTracking {
@@ -977,7 +1015,7 @@ private struct CalibrationSessionView: View {
                     let granted = await AVCaptureDevice.requestAccess(for: .video)
                     guard !Task.isCancelled else { return }
                     guard granted else {
-                        engine.startTracking() // surfaces permission error cleanly
+                        engine.startTracking()
                         return
                     }
                     beginFlowAfterCameraReady()
@@ -996,11 +1034,9 @@ private struct CalibrationSessionView: View {
             phase = .intro
             return
         }
-        switch selectedMode {
-        case .precisionCalibration:
-            runCalibrationSequence(isPrecision: true)
-        case .quickCalibration:
-            runCalibrationSequence(isPrecision: false)
+        switch initialMode {
+        case .smoothPursuitCalibration:
+            runSmoothPursuitCalibrationSequence()
         case .accuracyVerification:
             runVerificationSequence()
         }
@@ -1027,6 +1063,9 @@ private struct CalibrationSessionView: View {
                 if consecutiveFresh >= 3 {
                     isFixationLocked = true
                     warmupHint = nil
+                    // Wait for eyes to genuinely settle from the Start button onto the center pinpoint
+                    // so anchor_0 (center) is razor-sharp instead of catching mid-saccade arrival!
+                    await waitForFixationSettle(minMs: 420, maxMs: 1200)
                     return
                 }
             } else {
@@ -1055,124 +1094,53 @@ private struct CalibrationSessionView: View {
         isFixationLocked = engine.hasFreshFaceObservation(maxAgeSeconds: 0.35)
     }
 
-    private func captureStationaryDot(
-        at pt: CGPoint,
-        groupID: String,
-        targetFrames: Int,
-        weight: Double,
-        minSettleMs: Int,
-        maxSettleMs: Int
-    ) async {
-        targetNorm = pt
-        progress = 0
-        isFixationLocked = false
-        await waitForFixationSettle(minMs: minSettleMs, maxMs: maxSettleMs)
-        if Task.isCancelled { return }
-
-        var gotForDot = 0
-        let maxAttempts = targetFrames + 12
-        for attempt in 0..<maxAttempts {
-            if Task.isCancelled { return }
-            progress = Double(min(gotForDot + 1, targetFrames)) / Double(targetFrames)
-            if engine.captureCalibrationSample(
-                targetNorm: pt,
-                source: .explicitDot,
-                weight: weight,
-                groupID: groupID
-            ) {
-                capturedCount += 1
-                gotForDot += 1
-            }
-            if gotForDot >= targetFrames { break }
-            if attempt < maxAttempts - 1 {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-        }
-    }
-
-    private func runCalibrationSequence(isPrecision: Bool) {
+    private func runSmoothPursuitCalibrationSequence() {
         taskHandle?.cancel()
         didEndSessionCleanly = false
-        activeRunMode = isPrecision ? .precisionCalibration : .quickCalibration
+        activeRunMode = .smoothPursuitCalibration
         engine.beginExplicitCalibration()
         capturedCount = 0
+        pursuitSummary = nil
         verificationReport = nil
 
         taskHandle = Task { @MainActor in
+            // Stage 0: Cold-start webcam warmup & live face lock at center
             await waitForCameraAndFaceReady(timeoutMs: 6000)
             if Task.isCancelled { return }
 
-            if isPrecision {
-                // Stage 1: 25-point 5x5 serpentine grid (weights 0.0 -> 0.78 of overall bar)
-                phase = .dotGrid
-                for (idx, pt) in precisionGridPoints.enumerated() {
-                    if Task.isCancelled { return }
-                    dotIndex = idx
-                    overallProgress = 0.04 + 0.74 * (Double(idx) / Double(precisionGridPoints.count))
-                    instruction = "Follow the glowing dot · \(idx + 1) of \(precisionGridPoints.count)"
-                    await captureStationaryDot(
-                        at: pt,
-                        groupID: String(format: "prec_%02d", idx),
-                        targetFrames: 8,
-                        weight: 1.35,
-                        minSettleMs: idx == 0 ? 480 : 340,
-                        maxSettleMs: idx == 0 ? 1200 : 1050
-                    )
-                }
-            } else {
-                // Stage 1: 13-point quick grid (9 outer + 4 inner, weights 0.0 -> 0.80 of overall bar)
-                let totalQuickDots = quickGridPoints.count + innerDiamondPoints.count
-                phase = .dotGrid
-                for (idx, pt) in quickGridPoints.enumerated() {
-                    if Task.isCancelled { return }
-                    dotIndex = idx
-                    overallProgress = 0.04 + 0.76 * (Double(idx) / Double(totalQuickDots))
-                    instruction = "Follow the glowing dot · \(idx + 1) of \(totalQuickDots)"
-                    await captureStationaryDot(
-                        at: pt,
-                        groupID: "grid_\(idx)",
-                        targetFrames: 9,
-                        weight: 1.4,
-                        minSettleMs: idx == 0 ? 520 : 440,
-                        maxSettleMs: idx == 0 ? 1350 : 1350
-                    )
-                }
+            // Stage 1: 120 Hz Smooth Glide with 9 Anchor Micro-Pauses + Lockstep 30 Hz Camera Capture
+            let startHost = ProcessInfo.processInfo.systemUptime
+            pursuitStartHostTime = startHost
+            hudBarAtBottom = false
+            phase = .smoothPursuit
+            engine.startSmoothPursuitCapture(startHostTime: startHost)
 
-                phase = .innerDiamond
-                for (idx, pt) in innerDiamondPoints.enumerated() {
-                    if Task.isCancelled { return }
-                    let globalIdx = quickGridPoints.count + idx
-                    dotIndex = globalIdx
-                    overallProgress = 0.04 + 0.76 * (Double(globalIdx) / Double(totalQuickDots))
-                    instruction = "Follow the glowing dot · \(globalIdx + 1) of \(totalQuickDots)"
-                    await captureStationaryDot(
-                        at: pt,
-                        groupID: "inner_\(idx)",
-                        targetFrames: 8,
-                        weight: 1.3,
-                        minSettleMs: 420,
-                        maxSettleMs: 1250
-                    )
+            // Wait accurately on monotonic uptime until trajectory finishes (+180ms tail for lag alignment)
+            let endHost = startHost + trajectory.totalDuration + 0.18
+            while ProcessInfo.processInfo.systemUptime < endHost {
+                if Task.isCancelled {
+                    _ = engine.stopSmoothPursuitCapture()
+                    return
                 }
+                let remaining = endHost - ProcessInfo.processInfo.systemUptime
+                let sleepNs = UInt64(max(0.015, min(0.050, remaining)) * 1_000_000_000.0)
+                try? await Task.sleep(nanoseconds: sleepNs)
             }
-
+            _ = engine.stopSmoothPursuitCapture()
             if Task.isCancelled { return }
 
-            // Head-Turn Decoupling Stage
-            await runHeadTurnStage(
-                progressStart: isPrecision ? 0.78 : 0.80,
-                progressEnd: isPrecision ? 0.91 : 1.0
-            )
+            // Stage 2: Seamless center continuation into 4-direction head turn (← → ↑ ↓)
+            await runHeadTurnStage(progressStart: 0.80, progressEnd: 0.92)
             if Task.isCancelled { return }
 
-            // Gentle lateral posture lean (Precision only)
-            if isPrecision {
-                await runPostureShiftStage(progressStart: 0.91, progressEnd: 1.0)
-                if Task.isCancelled { return }
-            }
+            // Stage 3: Gentle lateral posture lean (← Left / Right →) for 3D head-translation decoupling
+            await runPostureShiftStage(progressStart: 0.92, progressEnd: 1.0)
+            if Task.isCancelled { return }
 
             overallProgress = 1.0
-            capturedCount = engine.finishExplicitCalibration(keepImplicit: false)
+            let result = engine.finishSmoothPursuitCalibration(trajectory: trajectory, keepImplicit: false)
+            pursuitSummary = result
+            capturedCount = result.samples.count
             didEndSessionCleanly = true
             phase = .complete
         }
@@ -1191,7 +1159,7 @@ private struct CalibrationSessionView: View {
         headDeltaYaw = 0
         headDeltaPitch = 0
         instruction = "Eyes on the center dot — gently turn your head"
-        await waitForFixationSettle(minMs: 550, maxMs: 1200)
+        await waitForFixationSettle(minMs: 420, maxMs: 1100)
         if Task.isCancelled { return }
 
         var waitedMs = 0
@@ -1236,11 +1204,9 @@ private struct CalibrationSessionView: View {
             }
 
             let checks = (headLeftDone ? 1 : 0) + (headRightDone ? 1 : 0) + (headUpDone ? 1 : 0) + (headDownDone ? 1 : 0)
-            if checks == 4 {
-                instruction = "Nice! Head movement captured"
-            } else {
-                instruction = "Eyes on the center dot — gently turn your head"
-            }
+            instruction = checks == 4
+                ? "Nice! Head movement captured"
+                : "Eyes on the center dot — gently turn your head"
 
             let stageFrac = max(Double(checks) / 4.0, Double(step + 1) / Double(maxSteps))
             progress = stageFrac
@@ -1280,7 +1246,7 @@ private struct CalibrationSessionView: View {
         leanRightDone = false
         headDeltaFX = 0
         instruction = "Almost done — eyes on center dot, gently lean"
-        try? await Task.sleep(nanoseconds: 450_000_000)
+        try? await Task.sleep(nanoseconds: 400_000_000)
         if Task.isCancelled { return }
 
         var baseFX: Double? = engine.latestLiveHeadPose()?.faceCenterX
@@ -1306,11 +1272,9 @@ private struct CalibrationSessionView: View {
             }
 
             let checks = (leanLeftDone ? 1 : 0) + (leanRightDone ? 1 : 0)
-            if checks == 2 {
-                instruction = "Great! Finishing up…"
-            } else {
-                instruction = "Almost done — eyes on center dot, gently lean"
-            }
+            instruction = checks == 2
+                ? "Great! Fitting your personal gaze model…"
+                : "Almost done — eyes on center dot, gently lean"
 
             let stageFrac = max(Double(checks) / 2.0, Double(step + 1) / Double(maxSteps))
             progress = stageFrac

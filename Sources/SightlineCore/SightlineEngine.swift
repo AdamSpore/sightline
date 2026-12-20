@@ -27,6 +27,10 @@ private final class PipelineSharedState: @unchecked Sendable {
     var latestFused: FusedGazeState?
     var pendingExplicitSamples: [CalibrationSample] = []
     var lastCapturedSampleTimestamp: TimeInterval = -1
+    var isPursuitCapturing: Bool = false
+    var pursuitStartHostTime: TimeInterval = 0
+    var lastPursuitFrameHostTime: TimeInterval = 0
+    var pendingPursuitFrames: [RawPursuitFrame] = []
     var pendingVerificationErrors: [(deg: Double, cm: Double, pt: Double)] = []
     var lastVerificationSampleTimestamp: TimeInterval = -1
     var lastVerificationReport: VerificationReport?
@@ -60,6 +64,7 @@ public final class SightlineEngine: ObservableObject {
     @Published public private(set) var isModelLoaded: Bool = false
     @Published public private(set) var lastError: String?
     @Published public private(set) var lastActionNotice: String?
+    @Published public private(set) var lastPursuitCalibrationResult: SmoothPursuitBuildResult?
 
     // User-configurable feature toggles (persisted cleanly in UserDefaults; skipped during init)
     private let userDefaults: UserDefaults
@@ -459,6 +464,7 @@ public final class SightlineEngine: ObservableObject {
 
         do {
             try camera.start { pixelBuffer, timestamp in
+                let frameArrivalHostTime = ProcessInfo.processInfo.systemUptime
                 let shouldRun: Bool = sharedRef.lock.withLock {
                     if !sharedRef.isTrackingActive || sharedRef.trackingGeneration != sessionGen || sharedRef.isProcessingFrame {
                         return false
@@ -476,6 +482,7 @@ public final class SightlineEngine: ObservableObject {
                     Self.processFrameBackground(
                         pixelBuffer: wrapped.buffer,
                         timestamp: timestamp,
+                        frameArrivalHostTime: frameArrivalHostTime,
                         expectedGeneration: sessionGen,
                         shared: sharedRef,
                         calibrator: calRef,
@@ -600,6 +607,8 @@ public final class SightlineEngine: ObservableObject {
             shared.dwellBlinkStartTime = 0
             shared.lastDwellTriggeredTargetID = nil
             shared.steadyCaretStartTime = 0
+            shared.isPursuitCapturing = false
+            shared.pendingPursuitFrames.removeAll()
         }
         camera.stop()
         streamServer.stop()
@@ -847,6 +856,8 @@ public final class SightlineEngine: ObservableObject {
             shared.dwellBlinkStartTime = 0
             shared.lastDwellTriggeredTargetID = nil
             shared.steadyCaretStartTime = 0
+            shared.isPursuitCapturing = false
+            shared.pendingPursuitFrames.removeAll()
         }
         refreshTelemetryCalibrationMetadata()
     }
@@ -862,18 +873,109 @@ public final class SightlineEngine: ObservableObject {
             shared.candidateCycleOffset = 0
             shared.pendingExplicitSamples.removeAll()
             shared.lastCapturedSampleTimestamp = -1
+            shared.isPursuitCapturing = false
+            shared.pursuitStartHostTime = 0
+            shared.lastPursuitFrameHostTime = 0
+            shared.pendingPursuitFrames.removeAll()
         }
+        lastPursuitCalibrationResult = nil
     }
 
     public func cancelCalibrationOrVerification() {
         implicitMonitor.isPausedForCalibration = false
         shared.lock.withLock {
             shared.isCalibrationOverlayActive = false
+            shared.isPursuitCapturing = false
             shared.pendingExplicitSamples.removeAll()
+            shared.pendingPursuitFrames.removeAll()
             shared.pendingVerificationErrors.removeAll()
             shared.lastCapturedSampleTimestamp = -1
             shared.lastVerificationSampleTimestamp = -1
         }
+    }
+
+    /// Starts lockstep native-framerate camera observation capture synchronized to `startHostTime`
+    /// (`ProcessInfo.processInfo.systemUptime`) for smooth-pursuit calibration.
+    public func startSmoothPursuitCapture(startHostTime: TimeInterval) {
+        shared.lock.withLock {
+            shared.pendingPursuitFrames.removeAll()
+            shared.pursuitStartHostTime = startHostTime
+            shared.lastPursuitFrameHostTime = 0
+            shared.isPursuitCapturing = true
+        }
+    }
+
+    /// Stops lockstep smooth-pursuit frame capture and returns how many raw frames were recorded.
+    @discardableResult
+    public func stopSmoothPursuitCapture() -> Int {
+        shared.lock.withLock {
+            shared.isPursuitCapturing = false
+            return shared.pendingPursuitFrames.count
+        }
+    }
+
+    /// Solves exact camera+pipeline+human pursuit lag `Δt*`, trims catch-up saccade outliers,
+    /// balances 5x5 spatial bin weights alongside the 9 stationary anchors and head-pose decoupling
+    /// frames, and fits `PersonalCalibrator`.
+    @discardableResult
+    public func finishSmoothPursuitCalibration(
+        trajectory: SmoothPursuitTrajectory = SmoothPursuitTrajectory(),
+        keepImplicit: Bool = false
+    ) -> SmoothPursuitBuildResult {
+        implicitMonitor.isPausedForCalibration = false
+        let (pursuitFrames, extraPoseSamples): ([RawPursuitFrame], [CalibrationSample]) = shared.lock.withLock {
+            shared.isCalibrationOverlayActive = false
+            shared.isPursuitCapturing = false
+            let pf = shared.pendingPursuitFrames
+            let ex = shared.pendingExplicitSamples
+            shared.pendingPursuitFrames.removeAll()
+            shared.pendingExplicitSamples.removeAll()
+            shared.lastCapturedSampleTimestamp = -1
+            return (pf, ex)
+        }
+
+        let built = SmoothPursuitCalibration.buildCalibratedSamples(frames: pursuitFrames, trajectory: trajectory)
+        let validPose = extraPoseSamples.filter {
+            $0.targetNorm.x.isFinite && $0.targetNorm.y.isFinite &&
+            $0.targetNorm.x >= -0.25 && $0.targetNorm.x <= 1.25 &&
+            $0.targetNorm.y >= -0.25 && $0.targetNorm.y <= 1.25
+        }
+        let combined = built.samples + validPose
+        let distinctTargets = Set(combined.map {
+            "\(Int(round(Double($0.targetNorm.x) * 10.0)))_\(Int(round(Double($0.targetNorm.y) * 10.0)))"
+        })
+        guard combined.count >= 12 && distinctTargets.count >= 4 else {
+            lastPursuitCalibrationResult = nil
+            refreshTelemetryCalibrationMetadata()
+            return SmoothPursuitBuildResult(
+                samples: [],
+                estimatedLagMs: built.estimatedLagMs,
+                anchorSampleCount: built.anchorSampleCount,
+                pursuitSampleCount: built.pursuitSampleCount,
+                rejectedOutlierCount: built.rejectedOutlierCount,
+                occupiedSpatialBins: built.occupiedSpatialBins
+            )
+        }
+
+        calibrator.replaceExplicitSamples(combined, keepImplicit: keepImplicit)
+        shared.lock.withLock {
+            shared.lastVerificationReport = nil
+            shared.lastDwellTriggeredTargetID = nil
+            shared.candidateCycleOffset = 0
+        }
+        temporalFilter.reset()
+        bayesianFusion.reset()
+        let finalResult = SmoothPursuitBuildResult(
+            samples: combined,
+            estimatedLagMs: built.estimatedLagMs,
+            anchorSampleCount: built.anchorSampleCount,
+            pursuitSampleCount: built.pursuitSampleCount,
+            rejectedOutlierCount: built.rejectedOutlierCount,
+            occupiedSpatialBins: built.occupiedSpatialBins
+        )
+        lastPursuitCalibrationResult = finalResult
+        refreshTelemetryCalibrationMetadata()
+        return finalResult
     }
 
     /// Captures the latest clean, fresh, unique observation paired with a known screen target (normalized [0, 1] x [0, 1]).
@@ -1022,6 +1124,7 @@ public final class SightlineEngine: ObservableObject {
     private nonisolated static func processFrameBackground(
         pixelBuffer: CVPixelBuffer,
         timestamp: TimeInterval,
+        frameArrivalHostTime: TimeInterval,
         expectedGeneration: UInt64,
         shared: PipelineSharedState,
         calibrator: PersonalCalibrator,
@@ -1127,6 +1230,24 @@ public final class SightlineEngine: ObservableObject {
             shared.isTrackingActive && shared.trackingGeneration == expectedGeneration
         }
         guard stillActiveAfterVision else { return }
+
+        // Lockstep native-framerate capture during smooth-pursuit calibration (stamped with frameArrivalHostTime
+        // BEFORE Vision/CoreML ran so variable neural latency never jitters trajectory timestamps!).
+        if calActive && !obs.eyeFeatures.isBlinking {
+            shared.lock.withLock {
+                if shared.isPursuitCapturing,
+                   shared.pendingPursuitFrames.count < 1200,
+                   (frameArrivalHostTime - shared.lastPursuitFrameHostTime) >= 0.025 {
+                    let elapsed = frameArrivalHostTime - shared.pursuitStartHostTime
+                    if elapsed >= 0.0 {
+                        shared.pendingPursuitFrames.append(
+                            RawPursuitFrame(elapsedSec: elapsed, observation: obs)
+                        )
+                        shared.lastPursuitFrameHostTime = frameArrivalHostTime
+                    }
+                }
+            }
+        }
 
         implicitMonitor.recordObservation(obs)
 

@@ -223,13 +223,9 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    func startCalibration(precision: Bool? = nil, isAutoLaunch: Bool = false) {
+    func startCalibration(isAutoLaunch: Bool = false) {
         guard !isCalibrationPresented else { return }
-        let usePrecision = precision ?? engine.preferPrecisionCalibration
-        if let precision {
-            engine.preferPrecisionCalibration = precision
-        }
-        let mode: CalibrationSessionMode = usePrecision ? .precisionCalibration : .quickCalibration
+        let mode: CalibrationSessionMode = .smoothPursuitCalibration
         permissions.refresh()
         // Request macOS Camera TCC permission BEFORE showing the `.screenSaver`-level overlay
         // so the system permission dialog is never hidden behind our full-screen calibration window!

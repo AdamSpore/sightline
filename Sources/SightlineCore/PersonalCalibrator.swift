@@ -613,6 +613,8 @@ public final class PersonalCalibrator: @unchecked Sendable {
         var groupMap: [String: [Int]] = [:]
         var headPoseGroups: [String: [Int]] = [:]
         var headTiltIndices: [Int] = []
+        var pursuitIndices: [Int] = []
+        var pursuitBinMap: [String: [Int]] = [:]
         var latestImplicitTS: TimeInterval = 0.0
         for (i, s) in all.enumerated() {
             if s.source == .explicitDot {
@@ -623,6 +625,10 @@ public final class PersonalCalibrator: @unchecked Sendable {
                 } else {
                     groupMap[key, default: []].append(i)
                 }
+            } else if s.source == .smoothPursuit {
+                pursuitIndices.append(i)
+                let key = dotGroupKey(for: s)
+                pursuitBinMap[key, default: []].append(i)
             } else if s.source == .implicitClick || s.source == .implicitCaret {
                 if s.timestamp.isFinite && s.timestamp > latestImplicitTS {
                     latestImplicitTS = s.timestamp
@@ -631,6 +637,16 @@ public final class PersonalCalibrator: @unchecked Sendable {
         }
         for (k, idxs) in groupMap.sorted(by: { $0.key < $1.key }) where idxs.count >= 2 {
             fixedDotGroups.append((k, idxs, all[idxs[0]].targetNorm))
+        }
+        var pursuitBinGroups: [(key: String, indices: [Int], meanTarget: CGPoint)] = []
+        for (k, idxs) in pursuitBinMap.sorted(by: { $0.key < $1.key }) where !idxs.isEmpty {
+            let inv = 1.0 / Double(idxs.count)
+            var mx = 0.0, my = 0.0
+            for idx in idxs {
+                mx += Double(all[idx].targetNorm.x) * inv
+                my += Double(all[idx].targetNorm.y) * inv
+            }
+            pursuitBinGroups.append((k, idxs, CGPoint(x: mx, y: my)))
         }
 
         var effWeights = all.map(\.weight)
@@ -773,11 +789,21 @@ public final class PersonalCalibrator: @unchecked Sendable {
             }
         }
 
-        // Precompute per-group mean standardized feature vectors for fast O(G) Post-Ridge affine debiasing.
+        // Precompute per-group mean standardized feature vectors for fast O(G) Post-Ridge affine debiasing
+        // & vertical cubic S-curve fitting (including 5x5 smooth-pursuit spatial bins for dense vertical rows!).
         let groupMeanZ: [[Double]] = fixedDotGroups.map { g in
             var m = [Double](repeating: 0, count: dim)
             let inv = 1.0 / Double(max(1, g.indices.count))
             for idx in g.indices {
+                let zi = Z[idx]
+                for j in 0..<dim { m[j] += zi[j] * inv }
+            }
+            return m
+        }
+        let pursuitBinMeanZ: [[Double]] = pursuitBinGroups.map { b in
+            var m = [Double](repeating: 0, count: dim)
+            let inv = 1.0 / Double(max(1, b.indices.count))
+            for idx in b.indices {
                 let zi = Z[idx]
                 for j in 0..<dim { m[j] += zi[j] * inv }
             }
@@ -817,6 +843,7 @@ public final class PersonalCalibrator: @unchecked Sendable {
         if fixedDotGroups.count >= 5 {
             // Precompute per-group sufficient statistics (plus head_tilt if holding out center dot).
             cachedGroupStats.reserveCapacity(fixedDotGroups.count)
+            let pursuitExclusionRadius = 0.14
             for g in fixedDotGroups {
                 var idxs = g.indices
                 // Prevent co-located head-pose frames from leaking when holding out that spatial dot.
@@ -829,6 +856,17 @@ public final class PersonalCalibrator: @unchecked Sendable {
                         idxs.append(contentsOf: matchingPose)
                     }
                 }
+                // Prevent nearby smooth-pursuit frames within a 0.14 spatial radius from leaking
+                // into the LODO CV training fold for this held-out stationary anchor!
+                if !pursuitIndices.isEmpty {
+                    let nearbyPursuit = pursuitIndices.filter { pIdx in
+                        let pt = all[pIdx].targetNorm
+                        return hypot(Double(pt.x - g.target.x), Double(pt.y - g.target.y)) < pursuitExclusionRadius
+                    }
+                    if !nearbyPursuit.isEmpty {
+                        idxs.append(contentsOf: nearbyPursuit)
+                    }
+                }
                 var gG = [Double](repeating: 0, count: dim * dim)
                 var gBx = [Double](repeating: 0, count: dim)
                 var gBy = [Double](repeating: 0, count: dim)
@@ -836,9 +874,10 @@ public final class PersonalCalibrator: @unchecked Sendable {
                 cachedGroupStats.append((gG, gBx, gBy, gw))
             }
 
-            // When calibrated with a dense 5x5 precision grid (>= 18 dots), include a lower regularization
-            // candidate (0.15) so LODO CV can unlock sharper nonlinear/embedding fits if held-out error improves.
-            let lambdaGrid = fixedDotGroups.count >= 18
+            // When calibrated with dense spatial coverage (either >= 18 dots or >= 7 anchors + >= 12 pursuit bins),
+            // include a lower regularization candidate (0.15) so LODO CV unlocks sharper fits if held-out error improves.
+            let hasDenseCoverage = fixedDotGroups.count >= 18 || (fixedDotGroups.count >= 7 && pursuitBinGroups.count >= 12)
+            let lambdaGrid = hasDenseCoverage
                 ? [0.15, 0.5, 1.8, 5.5]
                 : [0.25, 0.8, 2.2, 6.0]
             let noiseGrid = noiseDoF > 0 ? [0.25, 1.0, 3.0, 8.0] : [0.0]
@@ -885,20 +924,29 @@ public final class PersonalCalibrator: @unchecked Sendable {
                         let wx = choleskySolve(L, b: bx, dim: dim)
                         let wy = choleskySolve(L, b: by, dim: dim)
 
-                        // Fit fold-internal Post-Ridge affine debiasing strictly on training dot groups != gIdx.
+                        // Fit fold-internal Post-Ridge affine debiasing strictly on training dot groups != gIdx
+                        // plus spatially disjoint smooth-pursuit bins (>= 0.14 away from held-out dot).
                         var trPredX: [Double] = []
                         var trTargX: [Double] = []
                         var trPredY: [Double] = []
                         var trTargY: [Double] = []
-                        trPredX.reserveCapacity(fixedDotGroups.count - 1)
-                        trTargX.reserveCapacity(fixedDotGroups.count - 1)
-                        trPredY.reserveCapacity(fixedDotGroups.count - 1)
-                        trTargY.reserveCapacity(fixedDotGroups.count - 1)
+                        trPredX.reserveCapacity(fixedDotGroups.count + pursuitBinGroups.count)
+                        trTargX.reserveCapacity(fixedDotGroups.count + pursuitBinGroups.count)
+                        trPredY.reserveCapacity(fixedDotGroups.count + pursuitBinGroups.count)
+                        trTargY.reserveCapacity(fixedDotGroups.count + pursuitBinGroups.count)
                         for otherIdx in 0..<fixedDotGroups.count where otherIdx != gIdx {
                             trPredX.append(dot(groupMeanZ[otherIdx], wx))
                             trTargX.append(Double(fixedDotGroups[otherIdx].target.x))
                             trPredY.append(dot(groupMeanZ[otherIdx], wy))
                             trTargY.append(Double(fixedDotGroups[otherIdx].target.y))
+                        }
+                        for (bIdx, b) in pursuitBinGroups.enumerated() {
+                            if hypot(Double(b.meanTarget.x - g.target.x), Double(b.meanTarget.y - g.target.y)) >= 0.14 {
+                                trPredX.append(dot(pursuitBinMeanZ[bIdx], wx))
+                                trTargX.append(Double(b.meanTarget.x))
+                                trPredY.append(dot(pursuitBinMeanZ[bIdx], wy))
+                                trTargY.append(Double(b.meanTarget.y))
+                            }
                         }
                         let foldDebiasX = fitAffineDebias(preds: trPredX, targets: trTargX)
                         let foldDebiasY = fitAffineDebias(preds: trPredY, targets: trTargY)
@@ -1001,10 +1049,16 @@ public final class PersonalCalibrator: @unchecked Sendable {
         verticalCubicC2 = 0.0
         verticalCubicC3 = 0.0
         if fixedDotGroups.count >= 5 {
-            let predsX = groupMeanZ.map { dot($0, wx) }
-            let targsX = fixedDotGroups.map { Double($0.target.x) }
-            let predsY = groupMeanZ.map { dot($0, wy) }
-            let targsY = fixedDotGroups.map { Double($0.target.y) }
+            var predsX = groupMeanZ.map { dot($0, wx) }
+            var targsX = fixedDotGroups.map { Double($0.target.x) }
+            var predsY = groupMeanZ.map { dot($0, wy) }
+            var targsY = fixedDotGroups.map { Double($0.target.y) }
+            for (bIdx, b) in pursuitBinGroups.enumerated() {
+                predsX.append(dot(pursuitBinMeanZ[bIdx], wx))
+                targsX.append(Double(b.meanTarget.x))
+                predsY.append(dot(pursuitBinMeanZ[bIdx], wy))
+                targsY.append(Double(b.meanTarget.y))
+            }
             let dx = fitAffineDebias(preds: predsX, targets: targsX)
             let dy = fitAffineDebias(preds: predsY, targets: targsY)
             affineGainX = dx.gain
@@ -1058,6 +1112,12 @@ public final class PersonalCalibrator: @unchecked Sendable {
                     for otherIdx in 0..<fixedDotGroups.count where otherIdx != gIdx {
                         trPredY.append(dot(groupMeanZ[otherIdx], foldWy))
                         trTargY.append(Double(fixedDotGroups[otherIdx].target.y))
+                    }
+                    for (bIdx, b) in pursuitBinGroups.enumerated() {
+                        if hypot(Double(b.meanTarget.x - g.target.x), Double(b.meanTarget.y - g.target.y)) >= 0.14 {
+                            trPredY.append(dot(pursuitBinMeanZ[bIdx], foldWy))
+                            trTargY.append(Double(b.meanTarget.y))
+                        }
                     }
                     let foldDy = fitAffineDebias(preds: trPredY, targets: trTargY)
                     let foldLinY = trPredY.map { foldDy.gain * $0 + foldDy.bias }

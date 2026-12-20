@@ -2598,4 +2598,192 @@ final class SightlineCoreTests: XCTestCase {
         let eng2 = SightlineEngine(userDefaults: defaults)
         XCTAssertFalse(eng2.preferPrecisionCalibration, "Calibration preset preference must persist in UserDefaults")
     }
+
+    // MARK: - 24. Hybrid Smooth-Pursuit Calibration: Trajectory, Auto-Lag Solver, Outlier Trimming & Accuracy
+
+    func testSmoothPursuitCalibrationAutoLagRecoveryOutlierTrimmingAndAccuracy() {
+        let trajectory = SmoothPursuitTrajectory(hasCameraNotch: true, menuBarCenterNormY: 0.017, notchDipNormY: 0.050)
+        XCTAssertGreaterThan(trajectory.totalDuration, 30.0)
+        XCTAssertLessThan(trajectory.totalDuration, 38.0)
+
+        // Starts and ends cleanly at screen center (0.50, 0.50)
+        let startSt = trajectory.state(at: 0.0)
+        let endSt = trajectory.state(at: trajectory.totalDuration)
+        XCTAssertEqual(Double(startSt.point.x), 0.50, accuracy: 0.005)
+        XCTAssertEqual(Double(startSt.point.y), 0.50, accuracy: 0.005)
+        XCTAssertEqual(Double(endSt.point.x), 0.50, accuracy: 0.005)
+        XCTAssertEqual(Double(endSt.point.y), 0.50, accuracy: 0.005)
+
+        // Verify smooth velocity bounds, all 11 pause anchors, true Menu Bar reach (y <= 0.02),
+        // camera-notch clearance at top-center, and preview look-ahead
+        var maxSpeed = 0.0
+        var seenAnchors = Set<Int>()
+        var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0
+        var sampleT = 0.0
+        while sampleT <= trajectory.totalDuration {
+            let st = trajectory.state(at: sampleT)
+            maxSpeed = max(maxSpeed, st.speedNormPerSec)
+            if st.isPaused, let idx = st.pauseAnchorIndex { seenAnchors.insert(idx) }
+            let sx = Double(st.point.x)
+            let sy = Double(st.point.y)
+            minX = min(minX, sx); maxX = max(maxX, sx)
+            minY = min(minY, sy); maxY = max(maxY, sy)
+            // Must never hide inside the physical MacBook Pro camera notch (x in 0.45..0.55, y < 0.036)!
+            if abs(sx - 0.50) < 0.045 && sy < 0.12 {
+                XCTAssertGreaterThanOrEqual(sy, 0.040, "Notched trajectory must dip cleanly beneath the camera notch at x=\(sx), y=\(sy)")
+            }
+            sampleT += 0.05
+        }
+        XCTAssertEqual(seenAnchors.count, 11, "Trajectory must include all 11 stationary micro-pause anchors (including 5 top/menu-bar anchors)")
+        XCTAssertLessThanOrEqual(minX, 0.04)
+        XCTAssertGreaterThanOrEqual(maxX, 0.96)
+        XCTAssertLessThanOrEqual(minY, 0.02, "Trajectory must reach right onto the macOS Menu Bar line (got minY=\(minY))")
+        XCTAssertGreaterThanOrEqual(maxY, 0.93)
+        XCTAssertLessThanOrEqual(maxSpeed, 0.50, "Pursuit speed must stay smooth without ballistic jumps (got \(maxSpeed))")
+
+        let preview = trajectory.previewPath(from: 2.0, lookAheadSeconds: 0.65, steps: 12)
+        XCTAssertEqual(preview.count, 12)
+        XCTAssertTrue(preview.allSatisfy { $0.x.isFinite && $0.y.isFinite })
+
+        // Synthesize realistic 30 Hz webcam stream with a known true latency of 120 ms (0.120s),
+        // personal kappa offset, vertical eyelid S-curve, and 15 injected distracted-glance outliers!
+        let disp = DisplayMetrics(
+            displayID: 1,
+            frameTopLeft: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            physicalSizeMM: CGSize(width: 344, height: 222),
+            backingScaleFactor: 2.0
+        )
+        func makeV6Obs(
+            tx: Double, ty: Double,
+            headYaw: Double = 0.0, headPitch: Double = 0.0,
+            faceCenterX: Double = 0.50,
+            t: TimeInterval
+        ) -> GazeObservation {
+            let ux = tx - 0.5
+            let uy = ty - 0.5
+            let distCM = 58.0
+            let screenXCM = ux * 34.4
+            let screenYCM = ty * 22.2
+            let headXCM = (faceCenterX - 0.5) * 81.2
+            let trueYawDeg = atan2(screenXCM - headXCM, distCM) * 180.0 / .pi
+            let truePitchDeg = -atan2(screenYCM, distCM) * 180.0 / .pi - 2.3 * (uy * uy * uy) * 18.0
+            let yawEff = trueYawDeg + 2.4
+            let pitchEff = truePitchDeg - 1.6
+            let rayXCM = headXCM + distCM * tan(yawEff * .pi / 180.0)
+            let rayYCM = distCM * tan((-pitchEff) * .pi / 180.0)
+            let visX = (trueYawDeg / 34.0) * 0.26 - headYaw * 0.14
+            let visY = uy * 0.20 + 0.03 * (uy * uy * uy) - headPitch * 0.12
+            return GazeObservation(
+                timestamp: t,
+                headPose: HeadPose(
+                    yaw: headYaw, pitch: headPitch, roll: 0.0,
+                    faceCenterX: faceCenterX, faceCenterY: 0.50,
+                    faceWidthNorm: 0.26, estimatedDistanceCM: distCM
+                ),
+                eyeFeatures: EyePatchFeatures(
+                    leftIrisOffset: CGPoint(x: visX * 0.9, y: visY * 0.9),
+                    rightIrisOffset: CGPoint(x: visX * 0.9, y: visY * 0.9),
+                    leftVisionPupilOffset: CGPoint(x: visX, y: visY),
+                    rightVisionPupilOffset: CGPoint(x: visX, y: visY),
+                    cornealReflectionOffset: CGPoint(x: -visX * 0.1, y: -visY * 0.1),
+                    leftEAR: 0.28 - uy * 0.06,
+                    rightEAR: 0.28 - uy * 0.06,
+                    upperLidOffset: -0.22 + uy * 0.14,
+                    isBlinking: false,
+                    irisConfidence: 0.95
+                ),
+                neural: NeuralGazeOutput(
+                    yawDeg: yawEff - headYaw * 16.0, pitchDeg: pitchEff - headPitch * 14.0,
+                    eyeYawDeg: yawEff * 0.98 - headYaw * 16.0, eyePitchDeg: pitchEff * 0.98 - headPitch * 14.0,
+                    trYawDeg: yawEff * 1.01 - headYaw * 16.0, trPitchDeg: pitchEff * 1.01 - headPitch * 14.0,
+                    rayScreenXCM: rayXCM, rayScreenYCM: rayYCM,
+                    trRayScreenXCM: rayXCM, trRayScreenYCM: rayYCM,
+                    hasTransformerModel: true,
+                    yawStdDeg: 2.4, pitchStdDeg: 2.7
+                )
+            )
+        }
+
+        let trueLagSec = 0.120 // 120 ms true camera + human smooth pursuit latency
+        var rawFrames: [RawPursuitFrame] = []
+        let dt = 1.0 / 30.0
+        var t = 0.0
+        var frameIdx = 0
+        var injectedOutliers = 0
+        while t <= trajectory.totalDuration + 0.15 {
+            let stNow = trajectory.state(at: t)
+            let delayedPt = trajectory.state(at: max(0.0, t - trueLagSec)).point
+            var lookX = Double(delayedPt.x)
+            var lookY = Double(delayedPt.y)
+            // Inject 15 wild distracted glances strictly during moving segments
+            if !stNow.isPaused && frameIdx % 42 == 17 && injectedOutliers < 15 {
+                lookX = 1.0 - lookX
+                lookY = 1.0 - lookY
+                injectedOutliers += 1
+            }
+            let obs = makeV6Obs(tx: lookX, ty: lookY, t: 100.0 + t)
+            rawFrames.append(RawPursuitFrame(elapsedSec: t, observation: obs))
+            t += dt
+            frameIdx += 1
+        }
+
+        let built = SmoothPursuitCalibration.buildCalibratedSamples(frames: rawFrames, trajectory: trajectory)
+        XCTAssertEqual(built.estimatedLagMs, 120.0, accuracy: 20.0, "Auto-lag solver must recover 120 ms true lag within ±20 ms (got \(built.estimatedLagMs) ms)")
+        XCTAssertGreaterThanOrEqual(built.rejectedOutlierCount, 12, "Outlier gate must reject injected glance/saccade spikes (rejected \(built.rejectedOutlierCount))")
+        XCTAssertGreaterThanOrEqual(built.anchorSampleCount, 70)
+        XCTAssertGreaterThanOrEqual(built.occupiedSpatialBins, 18, "Smooth glide with dedicated top Menu Bar band must cover >= 18 spatial zones (got \(built.occupiedSpatialBins))")
+        let menuBarSamples = built.samples.filter { ($0.groupID ?? "").hasPrefix("pursuit_0_") }
+        XCTAssertGreaterThanOrEqual(menuBarSamples.count, 20, "Dedicated top Menu Bar spatial band must receive dense pursuit coverage")
+
+        // Combine with Stage 2 head_tilt + Stage 3 head_pose_shift and fit PersonalCalibrator
+        var allSamples = built.samples
+        var poseT = 200.0
+        for (hy, hp) in [(-0.14, 0.0), (-0.08, 0.0), (0.08, 0.0), (0.14, 0.0), (0.0, 0.07), (0.0, -0.07)] {
+            let obs = makeV6Obs(tx: 0.5, ty: 0.5, headYaw: hy, headPitch: hp, t: poseT)
+            allSamples.append(CalibrationSample(
+                timestamp: poseT, features: obs.buildFeatureVector(), poseVector: obs.poseVector,
+                targetNorm: CGPoint(x: 0.5, y: 0.5), weight: 0.45, source: .explicitDot, groupID: "head_tilt"
+            ))
+            poseT += 0.08
+        }
+        for fx in [0.46, 0.475, 0.49, 0.51, 0.525, 0.54] {
+            let obs = makeV6Obs(tx: 0.5, ty: 0.5, faceCenterX: fx, t: poseT)
+            allSamples.append(CalibrationSample(
+                timestamp: poseT, features: obs.buildFeatureVector(), poseVector: obs.poseVector,
+                targetNorm: CGPoint(x: 0.5, y: 0.5), weight: 0.45, source: .explicitDot, groupID: "head_pose_shift"
+            ))
+            poseT += 0.08
+        }
+
+        let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("sightline-pursuit-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        let cal = PersonalCalibrator(profileURL: tmpURL)
+        cal.replaceExplicitSamples(allSamples)
+        XCTAssertTrue(cal.isFitted)
+
+        // Verify accuracy on BOTH the 5 held-out verification targets AND actual top Menu Bar buttons (y = 0.017)!
+        let unseenChecks: [(Double, Double, Double, Double, Double)] = [
+            (0.17, 0.17, 0.0, 0.0, 0.50),
+            (0.83, 0.17, 0.09, -0.04, 0.50),
+            (0.83, 0.82, -0.08, 0.04, 0.50),
+            (0.17, 0.82, 0.0, 0.0, 0.535),
+            (0.62, 0.39, 0.05, 0.02, 0.465),
+            // Real macOS Menu Bar buttons: Apple/File menu (top-left), Edit/View menu, Sightline/Clock (top-right)
+            (0.08, 0.017, 0.0, 0.0, 0.50),
+            (0.24, 0.017, 0.0, 0.0, 0.50),
+            (0.88, 0.017, 0.0, 0.0, 0.50)
+        ]
+        var totalDeg = 0.0
+        for (ux, uy, hy, hp, fx) in unseenChecks {
+            let obs = makeV6Obs(tx: ux, ty: uy, headYaw: hy, headPitch: hp, faceCenterX: fx, t: poseT)
+            let pred = cal.predict(observation: obs, display: disp)
+            let targetPt = CGPoint(x: ux * disp.frameTopLeft.width, y: uy * disp.frameTopLeft.height)
+            let cm = disp.pointsToCM(CGPoint(x: pred.rawPoint.x - targetPt.x, y: pred.rawPoint.y - targetPt.y))
+            totalDeg += disp.cmToDegrees(cm, viewingDistanceCM: 58.0)
+            poseT += 0.05
+        }
+        let meanDeg = totalDeg / Double(unseenChecks.count)
+        XCTAssertLessThan(meanDeg, 0.65, "Hybrid smooth-pursuit + auto-lag + multi-pose calibration must achieve < 0.65 deg on disjoint unseen targets (got \(meanDeg))")
+    }
 }

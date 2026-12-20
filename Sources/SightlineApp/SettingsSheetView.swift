@@ -91,7 +91,7 @@ struct SettingsSheetView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This clears your personal calibration profile and click-learned adjustments. You can recalibrate anytime in 15 seconds.")
+            Text("This clears your personal calibration profile and click-learned adjustments. You can recalibrate anytime with a quick 30-second smooth glide.")
         }
     }
 
@@ -99,24 +99,26 @@ struct SettingsSheetView: View {
 
     private var generalTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Calibration preset
+            // Smooth-Glide Calibration info card
             SightlineCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    sectionHeader("CALIBRATION PRESET")
-                    Picker("Calibration Density", selection: $engine.preferPrecisionCalibration) {
-                        Text("Quick · 13 dots (~15s)").tag(false)
-                        Text("Precision · 25 dots (~30s)").tag(true)
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        sectionHeader("SMOOTH-GLIDE CALIBRATION")
+                        Text("Follow one gliding dot across the edges & center (~30s) with automatic lag alignment, head turns, and posture lean.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-
-                    Text(
-                        engine.preferPrecisionCalibration
-                            ? "Precision maps 25 screen points plus head turns and posture lean for maximum corner accuracy."
-                            : "Quick maps 13 key points plus head turns for a fast 15-second startup."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    Button("Recalibrate") {
+                        onDismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            onStartCalibration()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(SightlineTheme.handsFreeAccent)
+                    .controlSize(.small)
                 }
             }
 

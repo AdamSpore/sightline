@@ -1,6 +1,6 @@
 # Sightline Desktop — Windows & Linux Edition
 
-Cross-platform native desktop edition of **Sightline** for **Windows 10/11** and **Linux**, implementing 100% algorithmic parity with the macOS Swift/CoreML edition:
+Sightline for **Windows 10/11** and **Linux** uses fixed targets for calibration. For the moving dot shown in the Skydive demo, follow the [Mac setup instructions](../README.md#run-the-mac-demo).
 
 - **3D Perspective-Normalized ONNX Gaze Ensemble** (`GazeTR-Hybrid` ResNet-18 + 6-layer Transformer with Flip-TTA, `MPIIFaceGaze` with Flip-TTA, and binocular 36×60 `MPIIGaze` EyeCNN) accelerated on **DirectML GPU/NPU** (Windows: NVIDIA, AMD, Intel, Qualcomm) or **CUDA / ROCm / OpenVINO / CPU** (Linux).
 - **MediaPipe 478-Point 3D Facial & Iris Landmarks + Sub-Pixel Timm–Barth Iris & Corneal Glint**: Skull-anchored roll-invariant binocular canthal frame, 6DoF head pose, metric IPD viewing distance, EAR blink gating, and HiFiGaze screen-coupled corneal reflection cues.

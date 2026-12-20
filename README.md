@@ -1,19 +1,39 @@
 # Sightline
 
-Standalone on-device eye-tracking app for **macOS**, **Windows 10/11**, and **Linux** powered by your built-in or USB webcam, a 3-model 3D perspective-normalized neural gaze ensemble, and **screen-content-aware Bayesian fusion**.
+Look at an icon in the Dock and say **“Open this app.”** Sightline shows Skydive which icon you mean. It estimates where you’re looking using your laptop’s built-in camera and runs the eye tracking on your device. You don’t need a separate eye tracker.
+
+**[Download the Mac demo source (ZIP)](https://github.com/AdamSpore/sightline/archive/refs/tags/macos-moving-dot-demo.zip)** · [Install with Git](#build--install) · [Windows and Linux](desktop/README.md)
+
+## Run the Mac demo
+
+The demo uses **one moving dot** on an Apple silicon Mac running macOS 14 or later. You’ll need Xcode with its command line tools. The Mac models are included. Windows and Linux use fixed targets.
+
+1. Download the ZIP above and unzip it. Quit Sightline if it’s already running.
+2. Open Terminal, type `cd` followed by a space, drag the unzipped folder into the window, then press Return.
+3. Run the following command to build and open the app. This replaces any existing copy at `/Applications/Sightline.app`.
+
+```bash
+bash scripts/build_app.sh && open /Applications/Sightline.app
+```
+
+### Calibrate with the moving dot
+
+1. Allow **Camera** access. Enable **Accessibility** to help Sightline identify Dock icons and buttons. **Screen Access** is optional. Relaunch if prompted.
+2. Click **Start Smooth Calibration**. Keep your head still and follow the white dot with your eyes for about 30 seconds. It pauses briefly as it travels across the screen, including the menu bar and Dock.
+3. When the dot returns to the center, keep looking at it and follow the prompts to turn your head and lean gently from side to side.
+4. Choose **Open Controls** to try Skydive. To measure your accuracy first, choose **Run 5-Dot Accuracy Check**. Those five stationary dots are a separate test.
+
+Already have a saved calibration? Click the Sightline menu bar icon and choose **Recalibrate** to run the moving dot again.
 
 ## Try “open this app” with Skydive on a Mac
 
-Sightline uses your webcam to estimate where you’re looking. That estimate can land between two Dock icons. With Accessibility enabled, Sightline can ask macOS where the icons and buttons are and use that to narrow down the target.
+Skydive can see the screen you share. Sightline adds a pink **USER EYES** ring over the spot you’re looking at. Clicks pass through the ring to the app underneath.
 
-Skydive can already see the screen you share. Sightline adds a pink **USER EYES** ring where it thinks you’re looking. Clicks pass through the ring to the app underneath. Sightline excludes the ring from its own screen analysis so the tracker won’t chase its own marker.
+1. In Sightline’s controls, select **Share Eyes with AI**. If tracking is paused, click **Start**.
+2. Click **Copy AI Instructions** and paste them once into **ChatGPT → Skydive Settings → Custom Instructions**. They tell Skydive to look for the ring when you say “this” or “that.”
+3. Share your screen with Skydive. Look at a Dock icon, wait for the ring to settle on it, and say **“Open this app.”**
 
-1. [Install Sightline](#build--install), follow the permission prompts and calibrate the camera.
-2. Select **Share Eyes with AI**. If tracking is paused, click **Start**.
-3. Click **Copy AI Instructions** and paste them once into Skydive’s custom instructions. They tell Skydive to use the ring’s position at the moment you say “this” or “that.”
-4. With Skydive viewing your screen, look at an icon in the Dock. When the ring settles on it, say “open this app.”
-
-To keep a spot marked while you look away, press **Option + G**. Press it again to unpin. The marker can also show up in other recordings and screen shares. Pause tracking when you’re done.
+Press **Option + G** to pin the target while you look away. Press it again to unpin. The ring can appear in other recordings and screen shares, so pause tracking when you’re done.
 
 ## Credits
 
@@ -39,7 +59,7 @@ See [credits and model sources](CREDITS.md) for the researchers, datasets, libra
    - **`SightlineLaptopGaze`** (`MPIIFaceGaze` with built-in batch=2 Horizontal-Flip TTA)
    - **`SightlineEyeGaze`** (quality-weighted binocular `MPIIGaze` 36×60 eye-crop CNN)
 3. **Sub-Pixel Binocular Iris + Corneal Glint**: Combines Apple Vision rev-3 76-point landmarks (macOS) or MediaPipe 478-point 3D facial & iris landmarks (Windows & Linux), 6DoF head pose, inter-ocular metric viewing distance, roll-aligned Timm–Barth sub-pixel gradient iris localization, Eye Aspect Ratio blink gating, and `HiFiGaze`-inspired corneal specular reflection cues coupled with screen luminance centroid.
-4. **Physics-Based 3D Ray–Plane Calibration + MAC-Gaze Continual Self-Calibration**: 25-point Precision (5×5 serpentine + 4-direction head turn + lateral posture lean) or 13-point Quick calibration fitting a 57-D Wiener noise-covariance ridge regressor with physics-based 3D gaze-ray screen intersections (`arXiv:2502.04074`), neural vertical eyelid S-curve polynomials, LODO-CV-validated monotonic cubic vertical debiasing, balanced head-pose weighting, and exponentially time-decayed pre-click / typing-caret self-calibration (`MAC-Gaze`, `arXiv:2505.22769`).
+4. **Personal calibration**. On macOS, the [moving-dot algorithm](Sources/SightlineCore/SmoothPursuitCalibration.swift) uses 11 brief pauses to estimate the delay between the dot moving and the camera picking up your response. It corrects for that delay and filters out sudden glances away. Head turns and leans help distinguish eye movement from a change in posture. Windows and Linux offer 13-point Quick and 25-point Precision calibration. See [the Mac calibrator](Sources/SightlineCore/PersonalCalibrator.swift) for how Sightline fits the screen mapping and refines it over time.
 5. **Screen-Content Bayesian Fusion**: Fuses the calibrated webcam uncertainty ellipse with native OS accessibility UI bounding boxes/text lines (`AXUIElement` on macOS, Windows UI Automation on Windows, AT-SPI2 on Linux) + downscaled visual saliency & motion transients + Carr-style reading-line vertical-drift alignment. Includes an explicit blank-space hypothesis and strict prior-pull cap so it never hallucinates snaps over empty space.
 6. **Practical Modes & Unified Local API**:
    - Click-through floating HUD overlay (hidden from screen capture / Zoom / OBS by default)
@@ -55,13 +75,21 @@ See [credits and model sources](CREDITS.md) for the researchers, datasets, libra
 
 ### macOS (Apple Silicon / macOS 14+)
 
+To build the exact [demo version](https://github.com/AdamSpore/sightline/tree/macos-moving-dot-demo) with Git, quit Sightline and run these commands in a folder that doesn’t already contain `sightline-demo`.
+
 ```bash
-git clone https://github.com/AdamSpore/sightline.git
-cd sightline
-swift test
-./scripts/build_app.sh
-open /Applications/Sightline.app
+git clone --depth 1 --branch macos-moving-dot-demo https://github.com/AdamSpore/sightline.git sightline-demo
+cd sightline-demo
+./scripts/build_app.sh && open /Applications/Sightline.app
 ```
+
+If you already have a clone on `main` and want the latest changes, quit Sightline and run the following from the repository folder.
+
+```bash
+git pull --ff-only origin main && ./scripts/build_app.sh && open /Applications/Sightline.app
+```
+
+Follow [the moving-dot steps](#calibrate-with-the-moving-dot) when the app opens. If you still see a choice between **Quick** and **Precision** on a Mac, quit the old copy and open the newly built app in Applications.
 
 ### Windows 10 / 11 (PowerShell)
 
