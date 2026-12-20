@@ -2,6 +2,25 @@
 
 Standalone on-device eye-tracking app for **macOS**, **Windows 10/11**, and **Linux** powered by your built-in or USB webcam, a 3-model 3D perspective-normalized neural gaze ensemble, and **screen-content-aware Bayesian fusion**.
 
+## Try “open this app” with Skydive on a Mac
+
+Sightline uses your webcam to estimate where you’re looking. That estimate can land between two Dock icons. With Accessibility enabled, Sightline can ask macOS where the icons and buttons are and use that to narrow down the target.
+
+Skydive can already see the screen you share. Sightline adds a pink **USER EYES** ring where it thinks you’re looking. Clicks pass through the ring to the app underneath. Sightline excludes the ring from its own screen analysis so the tracker won’t chase its own marker.
+
+1. [Install Sightline](#build--install), follow the permission prompts and calibrate the camera.
+2. Select **Share Eyes with AI**. If tracking is paused, click **Start**.
+3. Click **Copy AI Instructions** and paste them once into Skydive’s custom instructions. They tell Skydive to use the ring’s position at the moment you say “this” or “that.”
+4. With Skydive viewing your screen, look at an icon in the Dock. When the ring settles on it, say “open this app.”
+
+To keep a spot marked while you look away, press **Option + G**. Press it again to unpin. The marker can also show up in other recordings and screen shares. Pause tracking when you’re done.
+
+## Credits
+
+Thanks to **[Yihua Cheng](https://github.com/yihuacheng) and Feng Lu** for [GazeTR](https://github.com/yihuacheng/GazeTR) and their [paper](https://arxiv.org/abs/2105.14424), **[hysts](https://github.com/hysts)** for the two [ptgaze](https://github.com/hysts/pytorch_mpiigaze_demo) models, and **[Yakhyokhuja Valikhujaev](https://github.com/yakhyo)** for the earlier MobileOne-S0 gaze model in [MobileGaze](https://github.com/yakhyo/gaze-estimation).
+
+See [credits and model sources](CREDITS.md) for the researchers, datasets, libraries, permissions and license notices behind Sightline.
+
 ## Platform Support
 
 | Platform | Neural Runtime & Hardware | UI Accessibility & Saliency | Overlay & Skydive Mode | Install |
@@ -88,4 +107,4 @@ See [docs/webcam_eye_tracking_research.md](docs/webcam_eye_tracking_research.md)
 
 ## Privacy
 
-100% local on-device processing. No camera frames, screen frames, accessibility labels, or calibration data ever leave your machine. The WebSocket server binds strictly to `127.0.0.1`.
+Sightline processes webcam images, screen content and calibration data on your device. Its WebSocket server binds to `127.0.0.1`. When you share your screen, the receiving app can see the screen contents, including the gaze marker in sharing mode and any labels you choose to display.
